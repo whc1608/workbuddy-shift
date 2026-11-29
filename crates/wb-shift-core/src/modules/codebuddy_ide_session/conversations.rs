@@ -56,6 +56,62 @@ pub(super) fn is_safe_conversation_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
 }
 
+/// 从 `workspace_key` 解出可读的工作目录路径。
+///
+/// 新版库的 `workspace_key` 是 URI 形态而不是裸路径，例如
+/// `uri-v1:file:///F%3A/myWorkspace/JavBoss`（盘符冒号被百分号编码）。
+/// 前端按「cwd 最后一段」分组与命名，所以这里要还原成 `F:\myWorkspace\JavBoss`；
+/// 解不出来（不是 URI / 非 file scheme / 解码失败）时返回空串，前端会落到「未分组」，
+/// 绝不拿原始 key 冒充路径——那会让分组名变成一长串 `uri-v1:file:///...`。
+pub(super) fn workspace_key_to_path(key: &str) -> String {
+    let rest = key
+        .strip_prefix("uri-v1:")
+        .or_else(|| key.strip_prefix("uri:"))
+        .unwrap_or(key);
+    let Some(path) = rest.strip_prefix("file://") else {
+        return String::new();
+    };
+    // `file:///F%3A/x` → `/F%3A/x`（去掉 authority 分隔后的前导 `/`），
+    // 盘符形态 `/F%3A/...` 解出来是 `/F:/...`，要再去掉开头的 `/` 才是合法 Windows 路径。
+    let decoded = percent_decode(path);
+    let trimmed = decoded.strip_prefix('/').unwrap_or(&decoded);
+    if is_windows_drive_path(trimmed) {
+        return trimmed.replace('/', "\\");
+    }
+    decoded
+}
+
+/// `%XX` 百分号解码（只处理 UTF-8 字节序列，非法序列原样保留）。
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        // 需要 3 个字节：`%` + 两位 hex。边界是 `index + 3 <= len`，写成 `<` 会漏掉
+        // 「恰好以 `%XX` 结尾」的路径（真实库里有 `...%3AbabyUU` 这种尾段）。
+        if bytes[index] == b'%' && index + 3 <= bytes.len() {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
+            if let Some(value) = hex.and_then(|text| u8::from_str_radix(text, 16).ok()) {
+                out.push(value);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `F:/x` 这种盘符开头的 Windows 路径。
+fn is_windows_drive_path(path: &str) -> bool {
+    let mut chars = path.chars();
+    matches!(
+        (chars.next(), chars.next(), chars.next()),
+        (Some(drive), Some(':'), Some('/')) if drive.is_ascii_alphabetic()
+    )
+}
+
 /// 稳定哈希：同一工作区每次列出的分组键必须一致（FNV-1a 两个种子拼成 32 位 hex，
 /// 与旧库的 md5 分组键保持同形，前端不区分来源）。
 pub(super) fn stable_workspace_hash(input: &str) -> String {
@@ -153,6 +209,10 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
 ///
 /// 返回的行与旧库列表同形（`id` / `workspaceHash` / `title` / `updatedAt` / `type` /
 /// `hasHistory`），额外带 `"store": "db"`，供前端原样回传给复制请求。
+///
+/// **必须带出工作区归属**（`cwd` / `spaceId` / `spaceName`）：前端的会话树按
+/// `spaceId` 合组、按 `cwd` 最后一段命名，缺了这三项会把整份新库列表塞进「未分组」
+/// （2026-11-29 实证：4 个真实空间的 38 条会话全部显示为「未分组」）。
 /// 库不存在、旧版 CLI 没有该表时返回空数组——调用方据此保持「只有旧会话」的行为。
 pub(super) fn list_sessions(uid: &str) -> Vec<Value> {
     let Some(path) = db_path() else {
@@ -173,16 +233,25 @@ pub(super) fn list_sessions_in(path: &Path, projects: Option<&Path>, uid: &str) 
         return Vec::new();
     }
     let bodies = projects.map(body_index).unwrap_or_default();
-    let mut statement = match conn.prepare(
+    // `workspace_display_name` 不是所有版本都有（旧库只有 `workspace_key`）：
+    // 缺列时用空串顶替，分组名回退到 `cwd` 最后一段，而不是整条列表查不出来。
+    let name_column = if has_column(&conn, "conversations", "workspace_display_name") {
+        "COALESCE(workspace_display_name, '')"
+    } else {
+        "''"
+    };
+    let sql = format!(
         "SELECT id, \
                 COALESCE(NULLIF(custom_title, ''), NULLIF(title, '')) AS label, \
                 COALESCE(workspace_key, '') AS workspace_key, \
                 COALESCE(type, '') AS ctype, \
-                COALESCE(last_message_at, created_at, 0) AS updated \
+                COALESCE(last_message_at, created_at, 0) AS updated, \
+                {name_column} AS workspace_name \
          FROM conversations \
          WHERE user_id = ?1 AND deleted_at IS NULL AND archived_at IS NULL \
-         ORDER BY updated DESC",
-    ) {
+         ORDER BY updated DESC"
+    );
+    let mut statement = match conn.prepare(&sql) {
         Ok(statement) => statement,
         Err(_) => return Vec::new(),
     };
@@ -193,6 +262,7 @@ pub(super) fn list_sessions_in(path: &Path, projects: Option<&Path>, uid: &str) 
             row.get::<_, String>(2)?,
             row.get::<_, String>(3)?,
             row.get::<_, i64>(4)?,
+            row.get::<_, String>(5)?,
         ))
     });
     let Ok(rows) = rows else {
@@ -200,7 +270,7 @@ pub(super) fn list_sessions_in(path: &Path, projects: Option<&Path>, uid: &str) 
     };
     let mut sessions = Vec::new();
     for row in rows.flatten() {
-        let (id, label, workspace_key, ctype, updated) = row;
+        let (id, label, workspace_key, ctype, updated, workspace_name) = row;
         if !is_safe_conversation_id(&id) {
             continue;
         }
@@ -213,10 +283,27 @@ pub(super) fn list_sessions_in(path: &Path, projects: Option<&Path>, uid: &str) 
             .and_then(|path| std::fs::metadata(path).ok())
             .map(|meta| meta.len() > 0)
             .unwrap_or(false);
+        let cwd = workspace_key_to_path(&workspace_key);
         let group_key = if workspace_key.trim().is_empty() {
             "unknown".to_string()
         } else {
-            workspace_key
+            workspace_key.clone()
+        };
+        // 新版库没有独立的 `spaces` 表：一条会话的工作区就是它的「空间」，
+        // 所以 `workspace_key` 直接当空间 id（同一目录的会话必合进同一组），
+        // 名字优先取库里的 `workspace_display_name`（正是 IDE 侧栏显示的那个）。
+        let space_id = if workspace_key.trim().is_empty() {
+            None
+        } else {
+            Some(workspace_key.clone())
+        };
+        let space_name = {
+            let name = workspace_name.trim();
+            if name.is_empty() {
+                None
+            } else {
+                Some(name.to_string())
+            }
         };
         sessions.push(json!({
             "id": id,
@@ -226,6 +313,11 @@ pub(super) fn list_sessions_in(path: &Path, projects: Option<&Path>, uid: &str) 
             "type": ctype,
             "hasHistory": has_history,
             "store": STORE_DB,
+            // 下面三项缺了会全部落进「未分组」：前端按 `cwd` 最后一段分组/命名，
+            // 并按 `spaceId` 合并同目录会话（2026-11-29 实证：新库会话全显示「未分组」）。
+            "cwd": cwd,
+            "spaceId": space_id,
+            "spaceName": space_name,
         }));
     }
     sessions

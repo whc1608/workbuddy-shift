@@ -1,7 +1,7 @@
 // 新版会话库（`~/.codebuddy/codebuddy.db`）的单测：临时库 + 临时正文目录。
 
 use crate::modules::codebuddy_ide_session::conversations::{
-    conversation_account_uids_in, list_sessions_in, migrate_sessions_in,
+    conversation_account_uids_in, list_sessions_in, migrate_sessions_in, workspace_key_to_path,
 };
 use rusqlite::Connection;
 use std::path::PathBuf;
@@ -75,6 +75,46 @@ fn list_new_store_sessions_only_for_current_account() {
     assert!(rows.iter().all(|row| row["id"] != "dddddddd-1111-2222-3333-444444444444"));
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 新库会话必须带出工作区归属，否则前端把整份列表塞进「未分组」（2026-11-29 实证）。
+#[test]
+fn list_carries_workspace_path_and_space() {
+    let root = temp_root("workspace");
+    let db = root.join("codebuddy.db");
+    seed_db(&db);
+    let rows = list_sessions_in(&db, None, SRC);
+    let first = rows
+        .iter()
+        .find(|row| row["id"] == ID_A)
+        .expect("会话应出现");
+
+    // `uri-v1:file:///F%3A/a` → `F:\a`：前端按最后一段分组命名。
+    assert_eq!(first["cwd"], "F:\\a", "{first:?}");
+    // 同一工作区直接当空间 id；测试库没有 workspace_display_name 列，名字回退为 null。
+    assert_eq!(first["spaceId"], "uri-v1:file:///F%3A/a", "{first:?}");
+    assert!(first["spaceName"].is_null(), "{first:?}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn workspace_key_decodes_to_readable_path() {
+    // 盘符冒号被百分号编码（真实库里的形态）。
+    assert_eq!(workspace_key_to_path("uri-v1:file:///F%3A/x"), "F:\\x");
+    // 非 ASCII 目录名（中文 / 空格）。
+    assert_eq!(
+        workspace_key_to_path("uri-v1:file:///F%3A/my%20dir/%E4%B8%AD%E6%96%87"),
+        "F:\\my dir\\中文"
+    );
+    // 无 scheme 前缀的裸 URI 也认。
+    assert_eq!(workspace_key_to_path("file:///C%3A/Users/x"), "C:\\Users\\x");
+    // 恰好以 `%XX` 结尾：解码不能漏掉最后三个字节。
+    assert_eq!(workspace_key_to_path("uri-v1:file:///F%3A/a%3A"), "F:\\a:");
+    // 解不出来一律空串：绝不拿原始 key 冒充路径（分组名会变成一长串 URI）。
+    assert_eq!(workspace_key_to_path(""), "");
+    assert_eq!(workspace_key_to_path("未知形"), "");
+    assert_eq!(workspace_key_to_path("https://example.com/x"), "");
 }
 
 #[test]
