@@ -83,6 +83,21 @@ fn unknown_member_reason(
     )
 }
 
+/// 新版会话库（`~/.codebuddy/codebuddy.db`）是否**明确**证明该成员还活着。
+///
+/// 只有「正文读得出来」才算证据：升级后新建的会话根本不在 `history/` 索引里，若直接套用
+/// 索引口径，一组全新的关联会话会被判成「全部失效」并从列表里隐藏。
+///
+/// **读不到 / 不在新库一律不是证据**（返回 `false`，交回索引判定）：旧格式会话在新库里本来
+/// 就没有正文，若把它当成「已消失」，清理会把仍存在的旧组整批删掉——正是这套 fail-closed
+/// 规则要防的事。缺库（干净环境、CI）同理。
+fn db_member_alive(member: &LinkMember) -> bool {
+    matches!(
+        codebuddy_ide_session::read_content(&member.session_id),
+        ContentState::Ready(_)
+    )
+}
+
 /// 组内存活状态汇总（插件 / IDE 侧）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum GroupLiveness {
@@ -119,9 +134,16 @@ impl IndexLiveness {
     ///
     /// 判定顺序与存储顺序无关（[`group_uids`] 排序去重），因此同样的现场总是得到同样的
     /// 结论——包括「拒绝文案里报哪个账号」。
+    ///
+    /// 每个账号的代表成员先查新版会话库：升级后新建的会话不在插件索引里，先套索引口径会
+    /// 把它们判成「已消失」并连带隐藏整组（见 [`db_member_liveness`]）。
     pub(super) fn group(&mut self, group: &LinkGroup) -> GroupLiveness {
         let mut unknown: Option<(String, ConversationIndexState)> = None;
         for uid in group_uids(group) {
+            // 新库能证实时直接放行；**不能证明**不等于「已消失」，继续交给索引判定。
+            if self.member_alive_via_db(group, uid) {
+                return GroupLiveness::Alive;
+            }
             match self.judge.member_liveness(group, uid) {
                 SessionLiveness::Alive => return GroupLiveness::Alive,
                 SessionLiveness::Gone => {}
@@ -133,6 +155,11 @@ impl IndexLiveness {
             Some((uid, state)) => GroupLiveness::Unknown { uid, state },
             None => GroupLiveness::Gone,
         }
+    }
+
+    /// 该账号的代表成员在新版会话库里是否**确认存活**。
+    fn member_alive_via_db(&self, group: &LinkGroup, uid: &str) -> bool {
+        session_link::representative_member(group, uid).is_some_and(db_member_alive)
     }
 }
 

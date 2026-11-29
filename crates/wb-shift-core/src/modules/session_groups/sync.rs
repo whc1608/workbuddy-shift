@@ -133,6 +133,22 @@ pub(super) fn resolve_pair(
     })
 }
 
+/// 该组的两侧代表成员是否都在新版会话库里。
+///
+/// 混在一起（一侧新库、一侧旧格式）时不走新库通道：那种组的正文来源不同，交回插件通道
+/// 处理才与历史行为一致。
+fn group_is_in_db(pair: &PairContext) -> bool {
+    let source = session_link::representative_member(&pair.group, &pair.source.uid);
+    let target = session_link::representative_member(&pair.group, &pair.target.uid);
+    match (source, target) {
+        (Some(source), Some(target)) => {
+            codebuddy_ide_session_sync::member_content_ready(&source.session_id)
+                && codebuddy_ide_session_sync::member_content_ready(&target.session_id)
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn preview_resolved_pair(
     client: SessionClient,
     scope: Option<WbVariant>,
@@ -145,17 +161,28 @@ pub(super) fn preview_resolved_pair(
         }
         SessionClient::CodebuddyIde => {
             let variant = scope.ok_or_else(|| "CodeBuddy IDE 缺少档位".to_string())?;
-            let root = client
-                .data_root()
-                .ok_or_else(|| "未找到 CodeBuddy IDE 会话数据目录".to_string())?;
-            vscode_session_sync::links_preview_in_for_variant(
-                CODEBUDDY_IDE_STORE,
-                &root,
-                &paths,
-                &pair.source.uid,
-                &pair.target_account,
-                variant,
-            )?
+            // 新版触发的会话在 `~/.codebuddy` 会话库里，插件索引树里没有它们：
+            // 该组成员属于新库时走新库通道，否则维持原样（旧格式会话仍在目录树里）。
+            if group_is_in_db(pair) {
+                codebuddy_ide_session_sync::links_preview_db(
+                    &paths,
+                    &pair.source.uid,
+                    &pair.target_account,
+                    variant,
+                )?
+            } else {
+                let root = client
+                    .data_root()
+                    .ok_or_else(|| "未找到 CodeBuddy IDE 会话数据目录".to_string())?;
+                vscode_session_sync::links_preview_in_for_variant(
+                    CODEBUDDY_IDE_STORE,
+                    &root,
+                    &paths,
+                    &pair.source.uid,
+                    &pair.target_account,
+                    variant,
+                )?
+            }
         }
         SessionClient::VscodeExt => {
             let root = client
@@ -466,18 +493,28 @@ pub(super) fn run_pair_sync(
             if ide_flavor(variant).is_running() {
                 return Err("检测到 CodeBuddy IDE 正在运行，请先完全退出后再同步会话。".to_string());
             }
-            let root = client
-                .data_root()
-                .ok_or_else(|| "未找到 CodeBuddy IDE 会话数据目录".to_string())?;
-            vscode_session_sync::sync_selected_in_for_variant(
-                CODEBUDDY_IDE_STORE,
-                &root,
-                &paths,
-                &pair.source.uid,
-                &pair.target_account,
-                selections,
-                variant,
-            )?
+            if group_is_in_db(pair) {
+                // 新库通道：单份 JSONL 的追加 / 替换，判定与凭据仍走同一份内核。
+                codebuddy_ide_session_sync::sync_selected_db(
+                    &paths,
+                    &pair.source.uid,
+                    &pair.target_account,
+                    selections,
+                )?
+            } else {
+                let root = client
+                    .data_root()
+                    .ok_or_else(|| "未找到 CodeBuddy IDE 会话数据目录".to_string())?;
+                vscode_session_sync::sync_selected_in_for_variant(
+                    CODEBUDDY_IDE_STORE,
+                    &root,
+                    &paths,
+                    &pair.source.uid,
+                    &pair.target_account,
+                    selections,
+                    variant,
+                )?
+            }
         }
         SessionClient::VscodeExt => {
             let _operation_lock = session_link::try_acquire_client_ops_lock(&paths)?;

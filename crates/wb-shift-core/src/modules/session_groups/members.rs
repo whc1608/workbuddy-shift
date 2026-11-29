@@ -2,6 +2,78 @@
 
 use super::*;
 
+/// 复制报告里**只含旧目录树条目**的副本（保留账号与另外两类清单）。
+///
+/// 旧登记按工作区目录定位正文，新库条目的 `workspaceHash` 为空，混着传会得到一堆
+/// 「复制报告条目缺少会话信息」的假错误——那会让界面显示「已复制但未建立关联」。
+fn legacy_only_report(report: &Value) -> Value {
+    let mut filtered = report.clone();
+    if let Some(items) = report.get("copied").and_then(Value::as_array) {
+        let legacy: Vec<Value> = items
+            .iter()
+            .filter(|item| {
+                item.get("workspaceHash")
+                    .and_then(Value::as_str)
+                    .is_some_and(|hash| !hash.trim().is_empty())
+            })
+            .cloned()
+            .collect();
+        filtered["copied"] = Value::Array(legacy);
+    }
+    filtered
+}
+
+/// 解析一条**来源会话**的复制项（新版会话库优先，回退旧目录树）。
+///
+/// 新版 CodeBuddy IDE 的会话在 `~/.codebuddy/codebuddy.db`（按 `user_id` 归属，正文是与 CLI
+/// 共用的 `projects/*.jsonl`），旧 `<数据根>/<uid>/.../history/` 只剩升级前的历史。两处都要认：
+/// 只查旧树时，升级后新建的会话在「新增关联会话」里根本选不到（弹窗列表为空）。
+///
+/// 顺序有意义：新库行带 `store = "db"`，复制时据此走「真复制（生成新 id）」；旧树行为
+/// `store = None`，仍走搬目录。
+pub(super) fn source_location(
+    client: SessionClient,
+    spec: SessionStoreSpec,
+    root: &Path,
+    source_uid: &str,
+    session_id: &str,
+) -> Result<CopyItem, String> {
+    if client == SessionClient::CodebuddyIde {
+        match codebuddy_ide_session::read_content(session_id) {
+            ContentState::Ready(_) => {
+                // 归属必须一致：新库按 `user_id` 分区，勾到别的账号的会话说明列表已过期。
+                let owners = codebuddy_ide_session::conversation_account_uids(
+                    std::slice::from_ref(&session_id.to_string()),
+                );
+                return match owners.get(session_id) {
+                    Some(uid) if uid == source_uid => Ok(CopyItem {
+                        workspace_hash: String::new(),
+                        conversation_id: session_id.to_string(),
+                        project_key: None,
+                        store: Some("db".to_string()),
+                    }),
+                    Some(_) => Err("来源会话不属于该账号".to_string()),
+                    // 归属读不到时不猜：宁可让用户重试，也不能把别人的会话搬过来。
+                    None => Err("来源会话归属无法确认".to_string()),
+                };
+            }
+            ContentState::Unavailable(reason) => return Err(reason),
+            // 新库里没有：继续试旧目录树（升级前的会话仍在那里）。
+            ContentState::Missing => {}
+        }
+    }
+    match vscode_session_sync::session_location_and_content(spec, root, source_uid, session_id) {
+        Some(location) if matches!(location.content, ContentState::Ready(_)) => Ok(CopyItem {
+            workspace_hash: location.workspace_hash,
+            conversation_id: session_id.to_string(),
+            project_key: Some(location.project_key),
+            store: None,
+        }),
+        Some(_) => Err("来源会话内容缺失或无法确认".to_string()),
+        None => Err("来源会话索引已不存在".to_string()),
+    }
+}
+
 /// 插件侧「复制 + 登记」共享段：复制给定会话到目标账号，并登记关联（无现成组则新建关联组）。
 ///
 /// 供 `add_member`（往已有组加成员）与 `copy_linked_sessions`（从零复制并建组）共用；
@@ -161,21 +233,7 @@ pub fn add_member(
             let spec = client
                 .store_spec()
                 .ok_or_else(|| "客户端数据仓不可用".to_string())?;
-            let location = vscode_session_sync::session_location_and_content(
-                spec,
-                &root,
-                &source.uid,
-                &source.session_id,
-            )
-            .ok_or_else(|| "来源会话索引已不存在，请刷新后重试".to_string())?;
-            if !matches!(location.content, ContentState::Ready(_)) {
-                return Err("来源会话内容缺失或无法确认，不能复制".to_string());
-            }
-            let item = CopyItem {
-                workspace_hash: location.workspace_hash,
-                conversation_id: source.session_id.clone(),
-                project_key: Some(location.project_key),
-            };
+            let item = source_location(client, spec, &root, &source.uid, &source.session_id)?;
             // 校验（含来源内容）全部完成后，插件侧才打开编辑器生命周期窗口：为注定失败的请求关编辑器是无谓的。
             let guard = prepare_editor_window(client, restart, true, &[target_uid.as_str()])?;
             let result = (|| -> Result<Value, String> {
@@ -185,6 +243,8 @@ pub fn add_member(
                             .backup_root()
                             .join(spec.backup_kind)
                             .join(config::utc_iso());
+                        // 先记下存储类型：`item` 随后被移进复制调用。
+                        let is_db = item.store.as_deref() == Some("db");
                         let report = codebuddy_ide_session::copy_codebuddy_ide_sessions_in(
                             &root,
                             &backup_root,
@@ -192,9 +252,16 @@ pub fn add_member(
                             &target_uid,
                             &[item],
                         )?;
-                        let link_errors = codebuddy_ide_session_sync::register_copied_sessions(
-                            &root, &paths, variant, &report,
-                        );
+                        let link_errors = if is_db {
+                            // 新库条目：正文在会话库里，旧登记按工作区目录找不到它。
+                            codebuddy_ide_session_sync::register_copied_in_db(
+                                &paths, variant, &report,
+                            )
+                        } else {
+                            codebuddy_ide_session_sync::register_copied_sessions(
+                                &root, &paths, variant, &report,
+                            )
+                        };
                         (report, link_errors)
                     }
                     SessionClient::VscodeExt | SessionClient::Jetbrains => {
@@ -308,27 +375,9 @@ pub fn copy_linked_sessions(
     let mut items = Vec::with_capacity(session_ids.len());
     let mut skipped: Vec<Value> = Vec::new();
     for session_id in session_ids {
-        match vscode_session_sync::session_location_and_content(
-            spec,
-            &root,
-            &source_uid,
-            session_id,
-        ) {
-            Some(location) if matches!(location.content, ContentState::Ready(_)) => {
-                items.push(CopyItem {
-                    workspace_hash: location.workspace_hash,
-                    conversation_id: session_id.clone(),
-                    project_key: Some(location.project_key),
-                })
-            }
-            Some(_) => skipped.push(json!({
-                "id": session_id,
-                "error": "来源会话内容缺失或无法确认",
-            })),
-            None => skipped.push(json!({
-                "id": session_id,
-                "error": "来源会话索引已不存在",
-            })),
+        match source_location(client, spec, &root, &source_uid, session_id) {
+            Ok(item) => items.push(item),
+            Err(reason) => skipped.push(json!({ "id": session_id, "error": reason })),
         }
     }
     if items.is_empty() {
@@ -357,9 +406,19 @@ pub fn copy_linked_sessions(
                     &target_uid,
                     &items,
                 )?;
-                let link_errors = codebuddy_ide_session_sync::register_copied_sessions(
-                    &root, &paths, variant, &report,
+                // 一次复制可能同时含旧格式与新库条目：两套登记各认自己那部分，失败原因合并上报。
+                // 旧内核的登记按「工作区目录树」定位正文（要求 32 位 `workspaceHash` 与目录存在），
+                // 因此只把带 `workspaceHash` 的条目交给它——否则新库条目会被它当成「缺少会话信息」。
+                let legacy_report = legacy_only_report(&report);
+                let mut link_errors = codebuddy_ide_session_sync::register_copied_sessions(
+                    &root,
+                    &paths,
+                    variant,
+                    &legacy_report,
                 );
+                link_errors.extend(codebuddy_ide_session_sync::register_copied_in_db(
+                    &paths, variant, &report,
+                ));
                 (report, link_errors)
             }
             SessionClient::VscodeExt | SessionClient::Jetbrains => plugin_copy_and_register(

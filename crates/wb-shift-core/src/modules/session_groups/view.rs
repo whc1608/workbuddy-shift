@@ -654,6 +654,13 @@ pub(super) fn member_snapshot(
             )
         }
         SessionClient::CodebuddyIde | SessionClient::VscodeExt | SessionClient::Jetbrains => {
+            if client == SessionClient::CodebuddyIde {
+                // 新版 IDE 的会话在 `~/.codebuddy` 会话库里，不在插件索引树中：
+                // 先按新库读取，读到就不再走插件路径（否则会显示「标题暂不可用 / 正文缺失」）。
+                if let Some(snapshot) = codebuddy_ide_session::member_snapshot(member) {
+                    return snapshot;
+                }
+            }
             let variant = session_link::member_variant(group, member);
             let rows = cache
                 .entry((variant.as_str().to_string(), member.uid.clone()))

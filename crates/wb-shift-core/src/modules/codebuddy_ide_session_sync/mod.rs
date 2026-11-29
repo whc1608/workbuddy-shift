@@ -50,11 +50,22 @@ fn active_source_uid(flavor: IdeFlavor) -> Result<String, String> {
     })
 }
 
+// 新版会话库（`~/.codebuddy` 单份 JSONL）通道：与插件索引不兼容，读写层独立，
+// 判定/凭据/基线仍复用同一份内核。按职责拆成公共工具、预览、登记、同步四块。
+mod db_common;
+mod db_preview;
+mod db_register;
+mod db_sync;
+
 mod preview;
 mod sync;
 
 pub use preview::{links_preview, links_preview_intl};
 pub(crate) use sync::sync_selected_for;
+
+pub(crate) use db_preview::{links_preview_db, member_content_ready};
+pub(crate) use db_register::register_copied_in_db;
+pub(crate) use db_sync::sync_selected_db;
 
 #[cfg(test)]
 mod tests {
