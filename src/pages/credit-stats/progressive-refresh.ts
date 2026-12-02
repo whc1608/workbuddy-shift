@@ -82,6 +82,8 @@ export async function runProgressiveRefresh(
       return;
     }
     const start = performance.now();
+    // 先刷新账号积分（`get_credit_expiry` 会把余额写成快照），再回读统计：
+    // 顺序反了就会读到「这一轮还没写进去」的旧快照，页面上的账号维度数字永远慢一拍。
     await deps.refreshCredits(ids);
     const next = await api.getCreditStatistics(false, deps.range);
     deps.commit(next);
@@ -93,6 +95,9 @@ export async function runProgressiveRefresh(
     const start = performance.now();
     try {
       const result = await api.refreshOfficialUsage();
+      // 官方用量与积分余额是**两个不同来源**，各自刷新后都要让统计重新投影一次：
+      // 这里的 `base` 必须重新取（不能用 `local`），否则会把积分任务刚写进去的
+      // 新余额覆盖回「几秒前」的那份。
       const base = await api.getCreditStatistics(false, deps.range);
       deps.commit({ ...base, officialUsage: result.officialUsage, elapsedMs: result.elapsedMs });
       hooks.onOfficial(result.officialUsage, result.elapsedMs, performance.now() - start);

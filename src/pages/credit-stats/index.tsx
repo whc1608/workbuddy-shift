@@ -112,6 +112,35 @@ function rangeFileLabel(range: StatsRangeKey): string {
 }
 
 /**
+ * 页面头部「当前数据更新于」的时间戳。
+ *
+ * 三个来源都要看，取**最新**的那个，而不是只认官方采集时刻：
+ *
+ * - `officialUsage.collectedAt`：官方用量接口的采集时刻；
+ * - `stats.generatedAt`：本次统计投影的时刻（官方不可用时它就是唯一依据）；
+ * - `creditUpdatedAtMap`：账号页「刷新」写下的时刻（卡片右下「19:18 更新」用的就是它）。
+ *
+ * 只认前两个会出现「账号页刚刷新完、切到积分页仍显示几十分钟前」的割裂——
+ * 2026-12-02 实证：账号页 19:18 刷新，积分页却仍显示 18:51。数据其实是同一份
+ * （`creditMap` 两边共用），只是时间戳没合并。
+ */
+export function mergedUpdatedAt(
+  officialCollectedAt: number | null | undefined,
+  generatedAt: number | null | undefined,
+  creditUpdatedAtMap: Record<string, number>,
+): number | null {
+  let latest: number | null = null;
+  const consider = (value: number | null | undefined): void => {
+    if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return;
+    if (latest === null || value > latest) latest = value;
+  };
+  consider(officialCollectedAt);
+  consider(generatedAt);
+  for (const value of Object.values(creditUpdatedAtMap)) consider(value);
+  return latest;
+}
+
+/**
  * 档位与客户端筛选：记住上次看的维度（与统计范围同一套 localStorage 偏好）。
  *
  * 只持久化「看的角度」；取数窗口 `dataRange` 由范围偏好派生，不单独存。
@@ -174,6 +203,7 @@ export default function CreditStatsPage() {
     accounts,
     creditMap,
     creditLoadingMap,
+    creditUpdatedAtMap,
     fetchAll,
     refreshCredits,
   } = useAccountsStore();
@@ -641,7 +671,10 @@ export default function CreditStatsPage() {
         <div className="min-w-0">
           <h1 className="text-[28px] font-semibold tracking-tight">积分统计</h1>
           <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
-            当前数据更新于 {stats ? formatDateTime(official?.collectedAt ?? stats.generatedAt) : "—"}
+            当前数据更新于{" "}
+            {formatDateTime(
+              mergedUpdatedAt(official?.collectedAt, stats?.generatedAt, creditUpdatedAtMap) ?? undefined,
+            )}
           </p>
           <p className="mt-1 max-w-2xl text-[11px] leading-5 text-muted-foreground">
             积分按账号汇总（国内版与国际版分开计算）；「客户端」筛选在官方明细上做，

@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import * as api from "@/lib/api";
+import { invalidateCreditStatisticsCache } from "@/lib/stats-cache";
 import { DEFAULT_VARIANT, normalizeVariant } from "@/lib/variant";
 import type {
   AccountMeta,
@@ -213,4 +214,9 @@ async function loadCredits(accountIds: string[], force: boolean, silent: boolean
     lastCreditRefreshAt: Date.now(),
     refreshingCredits: silent ? s.refreshingCredits : force ? false : s.refreshingCredits,
   }));
+  // 账号页刷新过的积分必须让积分统计页认账（`force` 即用户主动刷新，静默轮询不算）：
+  // 统计接口会把账号积分折算进本地快照与「账号」维度，缓存不清的话，切到积分页仍读到
+  // 刷新前的旧数字——这正是「两边刷新不能互认」的直接来源。只清缓存值、不触发请求：
+  // 积分页下次挂载 / 轮询自然会真正回读后端，不在账号页后台偷偷拉统计。
+  if (force) invalidateCreditStatisticsCache();
 }
