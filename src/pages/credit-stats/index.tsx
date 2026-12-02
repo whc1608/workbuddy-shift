@@ -28,7 +28,10 @@ import { StatsRangeControl } from "@/components/stats-range";
 import * as api from "@/lib/api";
 import { formatAmount, formatDateTime } from "@/lib/format";
 import { saveCsvFile, saveXlsxFile } from "@/lib/export-download";
-import { usePersistedPreferenceState } from "@/lib/persisted-preference";
+import {
+  usePersistedPreferenceState,
+  type PersistedPreferenceOptions,
+} from "@/lib/persisted-preference";
 import {
   invalidateCreditStatisticsCache,
   loadCreditStatistics,
@@ -108,6 +111,64 @@ function rangeFileLabel(range: StatsRangeKey): string {
   return statsRangeLabel(range).replace(/\s+/g, "");
 }
 
+/**
+ * 档位与客户端筛选：记住上次看的维度（与统计范围同一套 localStorage 偏好）。
+ *
+ * 只持久化「看的角度」；取数窗口 `dataRange` 由范围偏好派生，不单独存。
+ * `parse` 严格校验取值：旧版本存过的键名可能已改名，认不出就回默认，而不是带着
+ * 非法值渲染出一个没有任何选中项的工具栏。
+ */
+const VARIANT_VIEW_PREFERENCE: PersistedPreferenceOptions<StatsVariantView> = {
+  key: "workbuddy-shift.credit-stats.variant",
+  fallback: "all",
+  parse: (raw) =>
+    VARIANT_VIEW_OPTIONS.some((option) => option.key === raw) ? (raw as StatsVariantView) : null,
+  serialize: (value) => value,
+  eventName: "workbuddy-shift:credit-stats-variant-changed",
+};
+
+const CLIENT_VIEW_PREFERENCE: PersistedPreferenceOptions<CreditClientKey> = {
+  key: "workbuddy-shift.credit-stats.client",
+  fallback: "all",
+  parse: (raw) =>
+    Object.prototype.hasOwnProperty.call(CLIENT_VIEW_LABELS, raw) ? (raw as CreditClientKey) : null,
+  serialize: (value) => value,
+  eventName: "workbuddy-shift:credit-stats-client-changed",
+};
+
+/**
+ * 三个从属折叠区的展开状态（账号消耗构成 / 模型分类 / 资源包明细）。
+ *
+ * **首次进入全展开**，之后按用户自己的开合恢复：这一区块是页面主体信息，
+ * 默认收起会让「进来就能看到数字」变成「先点三下」，与页面定位不符。
+ *
+ * 存的是数组的顺序即展开顺序，值域只认三个已知 key：旧版本留下的已删区块
+ * （或手写进去的垃圾值）在 `parse` 里被丢掉，否则解锁的 `Accordion` 会因为
+ * 找不到对应 item 而少渲染一块。
+ */
+const ACCORDION_SECTIONS = ["account-usage", "models", "resources"] as const;
+type AccordionSection = (typeof ACCORDION_SECTIONS)[number];
+
+const ACCORDION_PREFERENCE: PersistedPreferenceOptions<AccordionSection[]> = {
+  key: "workbuddy-shift.credit-stats.sections",
+  fallback: [...ACCORDION_SECTIONS],
+  parse: (raw) => {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return null;
+      const known = parsed.filter((value): value is AccordionSection =>
+        ACCORDION_SECTIONS.includes(value as AccordionSection),
+      );
+      // 去重：同一个 section 出现两次会让 Radix 同时展开两份内容。
+      return [...new Set(known)];
+    } catch {
+      return null;
+    }
+  },
+  serialize: (value) => JSON.stringify(value),
+  eventName: "workbuddy-shift:credit-stats-sections-changed",
+};
+
 export default function CreditStatsPage() {
   const {
     accounts,
@@ -148,9 +209,11 @@ export default function CreditStatsPage() {
   const [loadFailure, setLoadFailure] = useState<CreditFailureHit | null>(null);
   /** 「重新登录」复用现有的 OAuth 登录弹窗（不新造流程）。 */
   const [oauthOpen, setOauthOpen] = useState(false);
-  const [viewVariant, setViewVariant] = useState<StatsVariantView>("all");
+  const [viewVariant, setViewVariant] = usePersistedPreferenceState(VARIANT_VIEW_PREFERENCE);
   /** 客户端筛选（与档位正交）：只在明细上做，选具体值时四卡改「据明细汇总」。 */
-  const [clientView, setClientView] = useState<CreditClientKey>("all");
+  const [clientView, setClientView] = usePersistedPreferenceState(CLIENT_VIEW_PREFERENCE);
+  /** 从属折叠区的展开状态；首次全展开，之后按用户的开合恢复。 */
+  const [openSections, setOpenSections] = usePersistedPreferenceState(ACCORDION_PREFERENCE);
   /** 显式关闭快照：只有用户在设置页关掉的客户端才从「客户端」筛选里移除。 */
   const disables = useExplicitToolDisables();
   const [rangeLoading, setRangeLoading] = useState(false);
@@ -404,7 +467,7 @@ export default function CreditStatsPage() {
     // 明细里没有该客户端（换账号、后端换了明细范围）→ 回到「全部」，不留一个空筛选项。
     if (clientView === "all") return;
     if (!clientOptions.some((option) => option.key === clientView)) setClientView("all");
-  }, [clientOptions, clientView]);
+  }, [clientOptions, clientView, setClientView]);
   const clientDetail = useMemo(() => {
     if (clientView === "all" || !filteredOfficial) return null;
     return filterOfficialByClient(filteredOfficial, clientView, variantAccountIds);
@@ -869,8 +932,17 @@ export default function CreditStatsPage() {
                 range={range}
               />
 
-              {/* 次要从属折叠：第一个（账号消耗构成）默认展开，其余收起 */}
-              <Accordion type="multiple" defaultValue={["account-usage"]} className="min-w-0">
+              {/* 次要从属折叠：首次全展开，之后按用户上次的开合恢复 */}
+              <Accordion
+                type="multiple"
+                value={openSections}
+                onValueChange={(next) =>
+                  setOpenSections(next.filter((value): value is AccordionSection =>
+                    ACCORDION_SECTIONS.includes(value as AccordionSection),
+                  ))
+                }
+                className="min-w-0"
+              >
                 <AccordionItem value="account-usage" className="min-w-0 border-t border-border/60">
                   <AccordionTrigger className="px-1 py-2.5 text-[13px] font-medium leading-5 text-foreground">
                     <span className="min-w-0 truncate text-left" title={accountUsageTitle}>
