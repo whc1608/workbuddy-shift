@@ -1,0 +1,37 @@
+
+[1m[30m[46m RUN [49m[39m[22m [36mv5.1.0 [39m[90mD:/wb-shift-r13/p5-qa[39m
+
+ [31m❯[39m src/pages/sessions/add-linked-session-dialog.test.ts [2m([22m[2m6 tests[22m[2m | [22m[31m1 failed[39m[2m)[22m[32m 28[2mms[22m[39m
+   [32m✓[39m 复制对话框的用量归属说明（R6-08） [2m(3)[22m
+     [32m✓[39m 写明「历史消耗归来源账号，副本只记录自己的新增」[32m 13[2mms[22m[39m
+     [32m✓[39m 点明同步也不搬、且「共消耗」不可按账号相加（账号级看「积分统计」）[32m 1[2mms[22m[39m
+     [32m✓[39m 不再出现已失效的「从本机导入」，也不断言副本一定显示 0[32m 1[2mms[22m[39m
+   [31m❯[39m 复制预览的汇总摘要（#59） [2m(3)[22m
+[31m     [31m×[31m 只列出非零类别，并给出总条数[39m[32m 10[2mms[22m[39m
+     [32m✓[39m 三类都有时按 复用 → 新增 → 待核验 顺序排列[32m 0[2mms[22m[39m
+     [32m✓[39m 没有任何判定时返回空串（调用方据此不渲染该行）[32m 0[2mms[22m[39m
+
+[31m⎯⎯⎯⎯⎯⎯⎯[39m[1m[41m Failed Tests 1 [49m[22m[31m⎯⎯⎯⎯⎯⎯⎯[39m
+
+[41m[1m FAIL [22m[49m src/pages/sessions/add-linked-session-dialog.test.ts[2m > [22m复制预览的汇总摘要（#59）[2m > [22m只列出非零类别，并给出总条数
+[31m[1mAssertionError[22m: expected '共 3 条：复用 1 · 新增 2 · 待核验 0' to be '共 3 条：复用 1 · 新增 2' // Object.is equality[39m
+
+Expected: [32m"共 3 条：复用 1 · 新增 2"[39m
+Received: [31m"共 3 条：复用 1 · 新增 2[7m · 待核验 0[27m"[39m
+
+[36m [2m❯[22m src/pages/sessions/add-linked-session-dialog.test.ts:[2m48:90[22m[39m
+    [90m 46|[39m [34mdescribe[39m([32m"复制预览的汇总摘要（#59）"[39m[33m,[39m () [33m=>[39m {
+    [90m 47|[39m   [34mit[39m([32m"只列出非零类别，并给出总条数"[39m[33m,[39m () [33m=>[39m {
+    [90m 48|[39m     expect(copyPlanSummary({ reuse: 1, expectedNew: 2, needsReview: 0,…
+    [90m   |[39m                                                                                          [31m^[39m
+    [90m 49|[39m       [32m"共 3 条：复用 1 · 新增 2"[39m[33m,[39m
+    [90m 50|[39m     )[33m;[39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯[22m[39m
+
+
+[2m Test Files [22m [1m[31m1 failed[39m[22m[90m (1)[39m
+[2m      Tests [22m [1m[31m1 failed[39m[22m[2m | [22m[1m[32m5 passed[39m[22m[90m (6)[39m
+[2m   Start at [22m 06:59:08
+[2m   Duration [22m 1.35s[2m (import 64%, transform 32%, tests 3%, worker 1%)[22m
+

@@ -17,7 +17,7 @@
 //!
 //! | 档位 | 判据 | 用户可见文案 |
 //! | --- | --- | --- |
-//! | [`FailureKind::LoginExpired`] | HTML 且像登录页（`login` / `signin` / `oauth` …），或 HTTP 401 网关 HTML 附带 `WWW-Authenticate: Bearer ... error="invalid_token"` / `"expired_token"` | 登录已失效，需要重新登录 |
+//! | [`FailureKind::LoginExpired`] | HTML 且像登录页（`login` / `signin` / `oauth` …），或 HTTP 401 附带 `WWW-Authenticate: Bearer ... error="invalid_token"` / `"expired_token"`（正文是网关页 / 空 / 纯文本 / **内嵌在上述 JSON 字段里的网页**都算） | 登录已失效，需要重新登录 |
 //! | [`FailureKind::GatewayHtml`] | HTML 但不是登录页（网关 / 代理错误页） | 服务端返回了网页而不是数据，可能是代理或网关拦截 |
 //! | [`FailureKind::Upstream`] | JSON 里有 `error` / `message` | 原样使用（官方给的人话） |
 //! | [`FailureKind::Malformed`] | 空响应 / 非 JSON 文本 | 返回格式异常（HTTP xxx） |
@@ -64,7 +64,7 @@ pub const HTTP_STATUS_FIELD: &str = "httpStatus";
 /// 失败档位（四档，见模块文档）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
-    /// 服务端给的是网页，且像官方登录页（或 401 网关页附带 Bearer `invalid_token`/`expired_token`）：登录态已失效，需要重新登录。
+    /// 服务端给的是网页，且像官方登录页（或 401 附带 Bearer `invalid_token`/`expired_token`，正文不限）：登录态已失效，需要重新登录。
     LoginExpired,
     /// 服务端给的是网页，但不是登录页：代理 / 网关拦下来了。
     GatewayHtml,
@@ -195,8 +195,8 @@ pub fn diagnostic_summary(status: u16, body: &str) -> String {
 
 /// 从响应体判定档位（纯函数）。
 ///
-/// 只该用在「JSON 解析失败」的正文上：JSON 走 [`sanitize_error_payload`]，
-/// 那里文案已经是人话（档位 [`FailureKind::Upstream`]）。
+/// 只该用在「JSON 解析失败」的正文上：JSON 走 [`sanitize_error_payload`]（人话、或按同一
+/// 套判据提升为 `LoginExpired`）。
 pub fn classify_body(body: &str) -> FailureKind {
     let text = body.trim();
     if text.is_empty() {
@@ -361,22 +361,42 @@ pub fn failure_response(status: u16, body: &str) -> Value {
     failure_response_with_auth(status, body, None)
 }
 
+/// 401 + `Bearer` 鉴权错误的**唯一**档位提升判据（issue #56）：正文不是 JSON 时由
+/// [`failure_response_with_auth`] 用，网页被塞进 JSON 的 `message` / `data.message` 时由
+/// [`sanitize_error_payload`] 用。只提升档位、不改业务码（`code` / `data.code` 原样保留，
+/// 404 回落与 401 刷新重试依赖它们）；`Upstream`（官方人话）信息量更大，不提升。
+fn promote_login_expired(
+    status: u16,
+    kind: FailureKind,
+    www_authenticate: Option<&str>,
+) -> FailureKind {
+    if status == 401
+        && kind != FailureKind::Upstream
+        && is_bearer_invalid_token_auth(www_authenticate)
+    {
+        FailureKind::LoginExpired
+    } else {
+        kind
+    }
+}
+
 /// 带 `WWW-Authenticate` 响应头的失败分类入口（由 [`super::http`] 调用）。
 ///
-/// 当且仅当 `status == 401`、正文被判为 [`FailureKind::GatewayHtml`] 且响应头携带
-/// `Bearer` `invalid_token` / `expired_token` 时，把档位提升为 [`FailureKind::LoginExpired`]。
+/// 当且仅当 `status == 401` 且响应头携带 `Bearer` 的 `invalid_token` / `expired_token`
+/// 时提升为 [`FailureKind::LoginExpired`]（判据见 [`promote_login_expired`]）。不再要求正文
+/// 先被判成 [`FailureKind::GatewayHtml`]：同一个「令牌被吊销」的事实，网关有时给整页 HTML，
+/// 有时给**空正文**或一句纯文本，响应头却始终带着 `invalid_token`；旧判据在空正文这一档会
+/// 退化成「返回格式异常（HTTP 401）」，用户看不到「去重新登录」这一步。
+///
+/// `Upstream` 除外：那是 JSON 里官方给的人话，原样透出更有信息量，且该分支根本不会走到这里
+/// （JSON 由 [`sanitize_error_payload`] 处理）。没有该响应头时行为完全不变：401 空正文仍是
+/// `Malformed`，401 网关页仍是 `GatewayHtml`。
 pub(super) fn failure_response_with_auth(
     status: u16,
     body: &str,
     www_authenticate: Option<&str>,
 ) -> Value {
-    let mut kind = classify_body(body);
-    if status == 401
-        && kind == FailureKind::GatewayHtml
-        && is_bearer_invalid_token_auth(www_authenticate)
-    {
-        kind = FailureKind::LoginExpired;
-    }
+    let kind = promote_login_expired(status, classify_body(body), www_authenticate);
     // 正文只在这里落一行日志；返回值里一个字节的原文都不带。
     eprintln!(
         "[http] 响应不是预期 JSON（{}）：{}",
@@ -449,15 +469,24 @@ fn rewrite_error_text(holder: &mut Value, kind: FailureKind, status: u16) -> boo
 /// 把它换成分类文案并打上 [`FAILURE_KIND_FIELD`]；业务字段（`code` / `data` 的结构）
 /// 一个都不动，因此 404 回落、401 刷新重试等既有判定完全不变。
 ///
-/// 没有夹带标记时**逐字返回原载荷**：绝大多数 JSON 错误是官方给的人话
-/// （[`FailureKind::Upstream`]），一个字都不该改。
-pub fn sanitize_error_payload(status: u16, payload: Value) -> Value {
+/// `www_authenticate` 是同一响应上的 `WWW-Authenticate` 头（多段已拼好），传进来是为了让
+/// 「受支持字段内嵌网页」与「直接返回网页」复用同一套 401 + Bearer 判据（issue #56）：旧实现
+/// 只净化、不提升档位，界面显示「网关拦截」而不是「登录已失效」。
+///
+/// 没有夹带标记时**逐字返回原载荷**（绝大多数 JSON 错误是官方给的人话），这条早退也保证
+/// 「401 + Bearer 信号但正文是普通业务 JSON」不会被升级。
+pub fn sanitize_error_payload(
+    status: u16,
+    payload: Value,
+    www_authenticate: Option<&str>,
+) -> Value {
     if !payload.is_object() {
         return payload;
     }
     let Some((kind, raw_text)) = payload_markup_kind(&payload) else {
         return payload;
     };
+    let kind = promote_login_expired(status, kind, www_authenticate);
     eprintln!(
         "[http] JSON 错误文案里夹带网页正文（{}）：{}",
         kind.as_wire(),

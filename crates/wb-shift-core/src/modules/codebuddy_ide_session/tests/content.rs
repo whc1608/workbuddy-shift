@@ -597,7 +597,18 @@ fn single_line_digest(line: &str, own_session_id: &str) -> Option<String> {
 #[ignore = "需要 WB_SAMPLE_PATH 指向真实正文样本（41MB），验收时手动跑"]
 fn r10_sample_meta_rewrite_diff_rate() {
     let path = std::env::var("WB_SAMPLE_PATH").expect("缺少 WB_SAMPLE_PATH 环境变量");
+    // 指到目录 / 不存在的路径 / 普通文本时都要**硬失败**，而且要说清是样本不对：
+    // 否则普通文本会让 `total == 0`，差异率算成 0%，看着像「after 很干净」的假绿。
+    assert!(
+        std::path::Path::new(&path).is_file(),
+        "WB_SAMPLE_PATH 必须指向一份真实正文 .jsonl 文件，当前是：{path}"
+    );
     let text = std::fs::read_to_string(&path).expect("样本正文不可读");
+    assert!(
+        text.lines()
+            .any(|line| line.trim_start().starts_with('{')),
+        "样本不是 jsonl（没有任何一行以 {{ 开头）：{path}"
+    );
     let own_id = std::path::Path::new(&path)
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())

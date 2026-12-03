@@ -285,7 +285,7 @@ export function AutoCheckinCard() {
                     className={PANEL_ROW}
                     id="ac-keep"
                     spec={CHECKIN_NUMBER_FIELDS.keepalive_days}
-                    description="天；0 表示每天无条件刷新"
+                    description="天；0 表示关闭后台保活（闲置账号更容易被要求重新登录）"
                     value={autosave.numDraft.keepalive_days ?? String(cfg.keepalive_days)}
                     onChange={(text) => autosave.onNumberChange("keepalive_days", text)}
                     onCommit={(raw) => autosave.onNumberCommit("keepalive_days", raw)}

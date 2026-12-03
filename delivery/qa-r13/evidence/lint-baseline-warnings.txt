@@ -1,0 +1,10 @@
+companion-ui/src/desktop/components/Rail.tsx:206:86 react-hooks/exhaustive-deps
+src/components/session-sync-section.tsx:140:6 react-hooks/exhaustive-deps
+src/components/session-sync-section.tsx:157:6 react-hooks/exhaustive-deps
+src/components/switch-account-dialog.tsx:119:6 react-hooks/exhaustive-deps
+src/hooks/use-auth-permission-guard.ts:66:6 react-hooks/exhaustive-deps
+src/lib/persisted-preference.ts:110:6 react-hooks/exhaustive-deps
+src/pages/accounts/signals/use-client-status-signals.ts:126:6 react-hooks/exhaustive-deps
+src/pages/settings/auto-checkin-card.tsx:58:6 react-hooks/exhaustive-deps
+src/pages/settings/auto-rotate-card.tsx:41:6 react-hooks/exhaustive-deps
+# total=9

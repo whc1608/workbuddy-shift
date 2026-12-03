@@ -18,12 +18,18 @@
  * `row-guard-invalid`（调用方给的指纹畸形）与它**完全同构**，不许写成一刀切：
  * 被跳过的永远只有「删数据库行」这一步，文件仍按三项指纹正常处理 —— 所以「文件已清理 /
  * 未移动」也必须按 `movedSessionIds` 分两支，否则其中一支必然撒谎。
+ *
+ * 第二条同样容易踩：`missing` **不等于**「被安全校验拦下」 —— 它表示 dry-run 之后、
+ * execute 之前文件自己没了（日志轮转、客户端清理缓存）。混进「形状 / 安全校验」桶里
+ * 会让用户以为出了安全问题，所以单独成句。
  */
 
 import type { StorageCleanResult, StorageCleanSkipped } from "@/lib/types";
 
 /** 指纹不符：列表加载后文件被改动过（多半是客户端在跑）。 */
 const FINGERPRINT_MISMATCH = "fingerprint-mismatch";
+/** 计划之后、执行之前文件已经不存在（日志轮转 / 客户端自己删掉）。 */
+const MISSING = "missing";
 /** 行本来就不存在（孤儿行 / 已被客户端删掉）。 */
 const ROW_NOT_FOUND = "row-not-found";
 /**
@@ -46,6 +52,7 @@ export function summarizeSkipped(
   if (skipped.length === 0) return null;
   const moved = new Set(movedSessionIds);
   let filesChanged = 0;
+  let filesVanished = 0;
   let pathsBlocked = 0;
   let rowsGoneCleaned = 0;
   let rowsGoneStuck = 0;
@@ -56,6 +63,8 @@ export function summarizeSkipped(
   for (const item of skipped) {
     if ("path" in item) {
       if (item.reason === FINGERPRINT_MISMATCH) filesChanged += 1;
+      // `missing` 不是「被校验拦下」，而是「执行时它已经没了」—— 归到安全校验里是错误归因。
+      else if (item.reason === MISSING) filesVanished += 1;
       else pathsBlocked += 1;
       continue;
     }
@@ -76,6 +85,9 @@ export function summarizeSkipped(
   const parts: string[] = [];
   if (filesChanged > 0) {
     parts.push(`${filesChanged} 个文件已变化（列表加载后被改动过），未清理`);
+  }
+  if (filesVanished > 0) {
+    parts.push(`${filesVanished} 个路径在执行前已不存在（可能被客户端删除或日志轮转）`);
   }
   if (pathsBlocked > 0) {
     parts.push(`${pathsBlocked} 个路径未通过形状 / 安全校验，未清理`);

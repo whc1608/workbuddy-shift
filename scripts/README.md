@@ -123,6 +123,7 @@ macOS / Linux 直接 `pnpm run tauri dev` 即可；单实例锁在 macOS 上由
 | `check-rust-locks.mjs` | 生产 Rust 禁止 `lock().unwrap()` / `lock().expect(`（锁中毒必须返回错误或显式恢复） |
 | `check-structure.mjs` | 结构约束：>500 行文件必须与 ARCHITECTURE 豁免表一致、core 不得依赖 tauri/axum、旧产品名不得回流、capability 不含 fs/shell/process、`allow(unused_imports)` 不超过基线 |
 | `check-companion-contract.mjs` | 悬浮窗公开演示 postMessage channel 两端一致检查 |
+| `check-release-assets.py` | 发版后资产校验（`build.yml` 的 release job 最后一步 + `test.yml` 的 `--selftest`）：8 份 `latest*.json` 清单齐全、Windows 只有一份人用安装包（0.2.0 例外只告警）、同 sha256 重复资产（`latest-macos-*` / `latest-darwin-*` 别名除外）、清单 version / 平台键 / 签名 key id 与仓库公钥一致、Release 正文含「下载哪个？」与「其余文件是什么？」。清单常量 `REQUIRED_MANIFESTS` 是 `smoke/preflight.py` 的**唯一真源**（它读不到才用兜底副本） |
 | `bump-version.sh` | 统一 bump 版本（单一版本源；同步 6 crate、前端/npm/tauri 清单与 Cargo.lock）。**前置依赖 `perl` 与 `node`**：脚本会在改动任何文件之前检查，缺失时打印补法并以非 0 退出、工作树保持不变（Windows Git Bash 的 `perl` 常不在 PATH 上，见 `docs/DEVELOPMENT.md` 的「发布新版本」） |
 | `publish-github-packages.sh` | 把 npmjs 上已发布的主包 + 5 个平台包重打包成 scoped 名（`@<scope>/…`）发到 GitHub Packages（备用渠道；`--dry-run` 只看差异。CI 由 `build.yml` 的发版 job 调用，历史版本用 `github-packages.yml` 回填） |
 | `build-companion.mjs` | 内置悬浮窗嵌入包 / 运行时 / 演示包构建（见 docs/companion.md） |
@@ -142,6 +143,7 @@ macOS / Linux 直接 `pnpm run tauri dev` 即可；单实例锁在 macOS 上由
 |---|---|
 | `smoke/common.py` | 结果契约唯一真源：字段 / 白名单 / `validate` / 读写 + CLI（`emit` / `cell` / `set` / `finish` / `validate` / `probe` / `sha256` / `selftest`）。离线自测 `python3 scripts/smoke/common.py selftest` |
 | `smoke/common.sh` | bash 侧薄封装：日志分组、超时包装（macOS 无 `timeout` 时内置兜底）、`WB_SHIFT_HOME` 沙箱、「记一格不中断」的 `smoke_pass/fail/skip/blocked`、证据落点 `smoke_evidence_dir <form>`（`<结果目录>/evidence/<form>`，随 `artifacts/` 一起上传） |
+| `smoke/common.ps1` | PowerShell 侧薄封装（被 `win/driver.ps1` dot-source，与 `common.sh` 同构同口径，同样只转发 `common.py` 的 CLI）：结果契约（`Add-Cell` / `Set-ResultField` / `Write-Evidence` / `Invoke-Guarded`）、进程存活与退出等待、版本双读与语义化比较、环境判定（SessionId=0 / WebView2 / 无桌面）、资产下载与 digest、启动四元证据 |
 | `smoke/preflight.py` | 预检：tag↔版本一致性（Cargo / package.json / npm 平台包 / tauri.conf）、Release 是正式版、必需资产齐全（复用 `check-release-assets.py` 的清单常量）、上一版 tag、`isLatest`（历史回填时决定 Windows 升级格是否 `skipped`）、GHCR manifests；写 `preflight.json` + `$GITHUB_OUTPUT` |
 | `smoke/render-conclusion.py` | 两用：① `--gate`（单个 job 的 Gate）校验结果 JSON、渲染格子表进 job summary，有 `fail` 才 exit 1、`blocked` 只告警；② `--matrix`（triage）渲染 6 形态 × 10 动作的结论矩阵，首行恒为 `**结论：PASS\|FAIL\|BLOCKED**`，并做跨文件版本一致性断言（`form=consistency` + `H`） |
 | `smoke/classify.py` | 归类：读全部 `<form>.json` → `triage-plan.json`（每项含 `form` / `cell` / `category` / `severity` / `action` / `reason` / `issueTitle`）。驱动已写的 `category` 优先，其次关键词兜底，**兜不出来 fail-closed 走 issue**；缺形态 / 零格归 A（重跑），而「文件在但契约非法」（缺 `category` / 类型错 / JSON 坏）归 `category=null` + `issue` + `severity=high`（流水线缺陷，重跑无用） |

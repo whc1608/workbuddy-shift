@@ -1197,6 +1197,48 @@
         );
     }
 
+    /// issue #54 第 6 条：修复是**幂等**的——干净存储上点修复必须什么都不做。
+    ///
+    /// 断言到字节 / revision / mtime / 备份四个层面：「点两次与点一次等价」不是文案承诺，
+    /// 而是「第二次不产生任何额外改动」。
+    #[test]
+    fn repair_session_links_is_a_noop_on_an_already_clean_store() {
+        let store = TempStore::new("repair-clean-noop");
+        store.seed(vec![group(
+            "g-1",
+            WbVariant::Cn,
+            vec![
+                stored_member("m-a", "uid-a", MemberState::Active),
+                stored_member("m-b", "uid-b", MemberState::Active),
+            ],
+            vec![pair_base("m-a", "m-b", "base-ok")],
+        )]);
+        let path = store.paths.session_links_file();
+        let bytes_before = std::fs::read(&path).unwrap();
+        let revision_before = store.store().revision;
+        let mtime_before = std::fs::metadata(&path).and_then(|meta| meta.modified()).ok();
+
+        let report = super::maintenance::repair_session_links_at(&store.paths).unwrap();
+
+        assert_eq!(report.fixed_pairs, 0, "没有失效基线就没有可修条目");
+        assert_eq!(report.remaining_groups, 1);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes_before, "不得改写主表");
+        assert_eq!(store.store().revision, revision_before, "不得推进 revision");
+        let mtime_after = std::fs::metadata(&path).and_then(|meta| meta.modified()).ok();
+        assert_eq!(mtime_after, mtime_before, "不得改 mtime");
+        assert!(
+            store.backup_files().is_empty(),
+            "没有修复动作就不该留下备份：{:?}",
+            store.backup_files()
+        );
+
+        // 连点两次同样不产生额外改动。
+        let again = super::maintenance::repair_session_links_at(&store.paths).unwrap();
+        assert_eq!(again.fixed_pairs, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
+        assert_eq!(store.store().revision, revision_before);
+    }
+
     #[test]
     fn repair_session_links_refuses_structural_damage_without_touching_file() {
         let store = TempStore::new("repair-structural");

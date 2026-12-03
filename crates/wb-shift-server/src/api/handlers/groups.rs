@@ -1,13 +1,18 @@
 //! groups 域的 HTTP handler。
 
 use axum::extract::rejection::JsonRejection;
+use axum::extract::Query;
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
 
 use crate::api::*;
+use std::collections::HashMap;
 use wb_shift_core::modules::variant::WbVariant;
 use wb_shift_core::modules::*;
+
+/// 旧版导入检测的缺省客户端（提示条在启动时就会问一次，漏传不该报错）。
+const DEFAULT_SESSION_CLIENT: &str = "workbuddy";
 
 /// 解析「客户端 + 档位范围」共同前缀。空 `client` 保留改造前的 `缺少 client` 文案。
 fn client_scope(
@@ -348,6 +353,87 @@ pub(crate) async fn api_repair_session_links(
             Ok(value) => json_ok(value),
             Err(error) => json_err(error.to_string(), StatusCode::INTERNAL_SERVER_ERROR),
         },
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 旧版关联导入（issue #58）
+// ---------------------------------------------------------------------------
+
+/// GET /api/session-links/legacy-import —— 首次检测（只读，不写任何文件）。
+///
+/// `client` 缺省按 `workbuddy` 处理：提示条在应用启动时就会问一次，不该因为漏传参数
+/// 反复报错；显式传其它客户端由 core 拒绝（本轮只支持 WorkBuddy）。
+pub(crate) async fn api_legacy_link_import_status(
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let raw = query
+        .get("client")
+        .map(String::as_str)
+        .unwrap_or(DEFAULT_SESSION_CLIENT);
+    let client = match session_groups::SessionClient::parse(raw) {
+        Ok(client) => client,
+        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+    };
+    match session_groups::legacy_import_status(client) {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+/// POST /api/session-links/legacy-import/preview —— 四类分类 + 汇总（只读）。
+pub(crate) async fn api_legacy_link_import_preview(
+    body: Result<Json<LegacyLinkImportScopeRequest>, JsonRejection>,
+) -> Response {
+    let request = match parse_body(body) {
+        Ok(request) => request,
+        Err(rejection) => return invalid_body(rejection),
+    };
+    let client = match session_groups::SessionClient::parse(&request.client) {
+        Ok(client) => client,
+        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+    };
+    match session_groups::legacy_import_preview(client) {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+/// POST /api/session-links/legacy-import/apply —— 用户确认后两阶段提交落盘。
+///
+/// `importUnrecoverable` 决定是否连「历史进度不可恢复」的组一起导入（成员关系照旧保留）。
+pub(crate) async fn api_legacy_link_import_apply(
+    body: Result<Json<LegacyLinkImportApplyRequest>, JsonRejection>,
+) -> Response {
+    let request = match parse_body(body) {
+        Ok(request) => request,
+        Err(rejection) => return invalid_body(rejection),
+    };
+    let client = match session_groups::SessionClient::parse(&request.client) {
+        Ok(client) => client,
+        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+    };
+    match session_groups::legacy_import_apply(client, request.import_unrecoverable) {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+/// POST /api/session-links/legacy-import/dismiss —— 记下「稍后再看」。
+pub(crate) async fn api_legacy_link_import_dismiss(
+    body: Result<Json<LegacyLinkImportScopeRequest>, JsonRejection>,
+) -> Response {
+    let request = match parse_body(body) {
+        Ok(request) => request,
+        Err(rejection) => return invalid_body(rejection),
+    };
+    let client = match session_groups::SessionClient::parse(&request.client) {
+        Ok(client) => client,
+        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+    };
+    match session_groups::legacy_import_dismiss(client) {
+        Ok(value) => json_ok(value),
         Err(error) => json_err(error, StatusCode::BAD_REQUEST),
     }
 }

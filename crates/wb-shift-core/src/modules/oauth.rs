@@ -1,6 +1,14 @@
 //! OAuth 扫码登录采集（复刻 cockpit 流程）。
 //!
 //! 对照 server.py `oauth_start` / `oauth_poll`。
+//!
+//! 两个入口共用同一条扫码 / 轮询链路，**只在写回处分支**：
+//! - [`oauth_start`]：首次添加账号，成功后按 uid 合并入库（既有语义，保持不变）；
+//! - [`oauth_start_relogin`]：账号卡片上的「重新登录」，成功后把凭据写回**已存在**的
+//!   那条记录（见 [`crate::modules::relogin`]），UID / 档位不一致一律拒写。
+//!
+//! 分支只由发起时记下的 `relogin` 目标决定，且不带目标时每一步都与改造前逐字一致
+//! （默认添加账号的调用方不受影响）。
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -9,6 +17,7 @@ use std::sync::{Mutex, OnceLock};
 use crate::modules::account;
 use crate::modules::config::{http_request, norm_ts, now_ms, now_secs, OAUTH_TIMEOUT_SECONDS};
 use crate::modules::locks;
+use crate::modules::relogin;
 use crate::modules::variant::WbVariant;
 
 struct OAuthInfo {
@@ -20,6 +29,14 @@ struct OAuthInfo {
     done: bool,
     result: Option<Value>,
     error: Option<String>,
+    /// 原位重登的目标账号 id（`id` 优先，也接受 `uid`）。
+    ///
+    /// `Some` = 本次登录是「重新登录某个已有账号」：轮询成功后**不**新建记录，而是走
+    /// [`relogin::apply_relogin`]。`None` = 首次添加（行为与改造前一致）。
+    ///
+    /// 为什么不放在账号库里：这是**一次登录请求**的属性，不是账号的属性；轮询记录本来就
+    /// 只存在于进程内存（`OAUTH_STATES`），进程重启即失效，与既有语义一致。
+    relogin: Option<String>,
 }
 
 static OAUTH_STATES: OnceLock<Mutex<HashMap<String, OAuthInfo>>> = OnceLock::new();
@@ -58,6 +75,48 @@ fn oauth_account_url(variant: WbVariant, state: &str) -> String {
 
 /// 发起登录：向官方申请 state，返回 loginId / verificationUri / expiresIn。
 pub async fn oauth_start(variant: WbVariant) -> Result<Value, String> {
+    begin_login(variant, None).await
+}
+
+/// 发起**原位重登**：与「添加账号」完全相同的扫码流程，成功后把凭据写回 `account_id`
+/// 这条既有记录（不新增账号、不碰官方客户端进程）。
+///
+/// 两道校验在这里先做一遍，让用户**扫码之前**就知道这次重登不可能成功：
+/// 账号还在、档位一致。UID 校验只能等拿到扫码结果之后做（那时才知道是谁登录了），
+/// 相关拒写逻辑在 [`relogin::apply_relogin`]。
+pub async fn oauth_start_relogin(variant: WbVariant, account_id: &str) -> Result<Value, String> {
+    let target_id = validate_relogin_target(variant, account_id, account::find_account)?;
+    begin_login(variant, Some(target_id)).await
+}
+
+/// [`oauth_start_relogin`] 的校验部分（纯逻辑，`lookup` 由调用方注入便于单测）。
+///
+/// 返回可直接用于写回的账号 id（trim 后），错误面向用户可读。三条拒绝理由都必须说清
+/// 「下一步做什么」：空 id（前端参数错了）、账号不存在（已被删除）、档位不符（点错了卡片）。
+fn validate_relogin_target(
+    variant: WbVariant,
+    account_id: &str,
+    lookup: impl Fn(&str) -> Option<Value>,
+) -> Result<String, String> {
+    let account_id = account_id.trim();
+    if account_id.is_empty() {
+        return Err("缺少要重新登录的账号 id".to_string());
+    }
+    let target =
+        lookup(account_id).ok_or_else(|| "要重新登录的账号不存在（可能已被删除）".to_string())?;
+    let target_variant = account::variant_of(&target);
+    if target_variant != variant {
+        return Err(format!(
+            "该账号属于{}，不能用{}登录覆盖：请在账号所在档位重新登录",
+            target_variant.label(),
+            variant.label()
+        ));
+    }
+    Ok(account_id.to_string())
+}
+
+/// 两个入口共用的「申请 state + 记录轮询上下文」实现。
+async fn begin_login(variant: WbVariant, relogin_target: Option<String>) -> Result<Value, String> {
     let login_id = format!("wb_{}", uuid::Uuid::new_v4().simple());
     let url = oauth_state_url(variant);
     let resp = http_request(&url, "POST", Some(json!({})), None).await;
@@ -93,6 +152,7 @@ pub async fn oauth_start(variant: WbVariant) -> Result<Value, String> {
             done: false,
             result: None,
             error: None,
+            relogin: relogin_target,
         },
     );
     drop(map);
@@ -128,16 +188,16 @@ fn domain_mismatch_error(variant: WbVariant, domain: &str) -> Option<String> {
     }
     Some(format!(
         "登录响应的 domain（{domain}）与{}档位不符，已拒绝入库",
-        match variant {
-            WbVariant::Cn => "国内版",
-            WbVariant::Ai => "国际版",
-        }
+        variant.label()
     ))
 }
 
-/// 轮询一次官方 token 接口。成功则拉取账号信息并入库。
+/// 轮询一次官方 token 接口。成功则拉取账号信息并写回。
+///
+/// 写回目标由发起时记下的 `relogin` 决定：有目标 → 原位重登（只改那一条记录，UID / 档位
+/// 不一致拒写）；无目标 → 首次添加（既有按 uid 合并语义，逐字不变）。
 pub async fn oauth_poll(login_id: &str) -> Value {
-    let (state, variant) = {
+    let (state, variant, relogin_target) = {
         let Ok(mut map) = locks::guard(oauth_states(), "登录") else {
             return json!({"done": true, "error": "登录状态锁已损坏，请重启 WorkBuddy Shift 后重新发起登录"});
         };
@@ -153,7 +213,7 @@ pub async fn oauth_poll(login_id: &str) -> Value {
             return json!({"done": true, "error": "登录超时"});
         }
         // 用发起档位拼域名与 platform，不跟随当前列表档位。
-        (info.state.clone(), info.variant)
+        (info.state.clone(), info.variant, info.relogin.clone())
     };
 
     let url = oauth_token_url(variant, &state);
@@ -258,22 +318,24 @@ pub async fn oauth_poll(login_id: &str) -> Value {
         "createdAt": now_ms(),
     });
 
-    let account = match account::save_collected_account(account) {
-        Ok(saved) => saved,
-        Err(error) => {
-            let error = format!("保存账号失败: {error}");
-            if let Ok(mut map) = locks::guard(oauth_states(), "登录") {
-                if let Some(info) = map.get_mut(login_id) {
-                    info.done = true;
-                    info.error = Some(error.clone());
-                }
-            }
-            return json!({"done": true, "error": error});
-        }
+    // 写回：两条路径的共同点是「结果都是一个账号的元信息」，差别只在写回目标。
+    //
+    // - 原位重登：**只改那一条既有记录**（不新增、不改 id / uid），UID 或档位不一致时
+    //   `apply_relogin` 直接返回错误、账号库一个字节都不写；错误原样交给前端展示，
+    //   这里**不得**回退成「那当新账号存起来」——那正是本功能要防的事故；
+    // - 首次添加：既有 `save_collected_account`（按 uid 合并），语义逐字不变。
+    let result = match relogin_target.as_deref() {
+        Some(target) => match relogin::apply_relogin(target, &account) {
+            Ok(meta) => meta,
+            Err(error) => return fail_oauth(login_id, error),
+        },
+        None => match account::save_collected_account(account) {
+            Ok(saved) => account::account_meta(&saved),
+            Err(error) => return fail_oauth(login_id, format!("保存账号失败: {error}")),
+        },
     };
 
-    let result = account::account_meta(&account);
-    // 账号已经入库：先返回成功结果；写回轮询记录只是让后续重复轮询读到同一结果，
+    // 账号已经写回：先返回成功结果；写回轮询记录只是让后续重复轮询读到同一结果，
     // 锁损坏时不该把一次成功的登录改判为失败。
     if let Ok(mut map) = locks::guard(oauth_states(), "登录") {
         if let Some(info) = map.get_mut(login_id) {
@@ -373,13 +435,81 @@ mod tests {
                     done: false,
                     result: None,
                     error: None,
+                    relogin: None,
                 },
             );
         }
         assert_eq!(map.get(&cn_id).unwrap().variant, WbVariant::Cn);
         assert_eq!(map.get(&ai_id).unwrap().variant, WbVariant::Ai);
+        assert_eq!(
+            map.get(&cn_id).unwrap().relogin,
+            None,
+            "默认添加不带重登目标"
+        );
         map.remove(&cn_id);
         map.remove(&ai_id);
+    }
+
+    /// 原位重登的目标只影响**那一次**登录：其它 loginId 仍是「添加账号」语义。
+    #[test]
+    fn oauth_state_keeps_relogin_target_per_login() {
+        let relogin_id = format!("test-relogin-{}", uuid::Uuid::new_v4().simple());
+        let add_id = format!("test-add-{}", uuid::Uuid::new_v4().simple());
+        let mut map = oauth_states().lock().unwrap();
+        for (id, relogin) in [(&relogin_id, Some("id-a".to_string())), (&add_id, None)] {
+            map.insert(
+                id.clone(),
+                OAuthInfo {
+                    variant: WbVariant::Cn,
+                    state: "state-1".to_string(),
+                    expires_at: now_secs() + OAUTH_TIMEOUT_SECONDS,
+                    done: false,
+                    result: None,
+                    error: None,
+                    relogin,
+                },
+            );
+        }
+        assert_eq!(
+            map.get(&relogin_id).unwrap().relogin.as_deref(),
+            Some("id-a")
+        );
+        assert_eq!(map.get(&add_id).unwrap().relogin, None);
+        map.remove(&relogin_id);
+        map.remove(&add_id);
+    }
+
+    /// 原位重登的入口校验：账号不存在 / 空 id / 档位不符都要在**扫码之前**失败，
+    /// 且错误文案要能指导用户下一步。
+    ///
+    /// `lookup` 由用例注入：这些分支在发起 state 请求之前就返回，因此既不联网，
+    /// 也不会读真实账号库（`find_account` 只在生产入口里用）。
+    #[test]
+    fn relogin_start_rejects_bad_targets_before_any_request() {
+        let empty =
+            validate_relogin_target(WbVariant::Cn, "   ", |_| None).expect_err("空 id 必须报错");
+        assert!(empty.contains("缺少"), "实际：{empty}");
+
+        let missing =
+            validate_relogin_target(WbVariant::Cn, "id-a", |_| None).expect_err("不存在必须报错");
+        assert!(missing.contains("不存在"), "实际：{missing}");
+
+        let cn_account = json!({"id": "id-a", "uid": "uid-a", "variant": "cn"});
+        let cross = validate_relogin_target(WbVariant::Ai, "id-a", |id| {
+            (id == "id-a").then(|| cn_account.clone())
+        })
+        .expect_err("档位不符必须报错");
+        assert!(
+            cross.contains("国内版") && cross.contains("国际版"),
+            "必须点名两侧档位，实际：{cross}"
+        );
+
+        // 正常路径返回 trim 后的 id（写回时按它定位记录）。
+        let ok = validate_relogin_target(WbVariant::Cn, "  id-a ", |id| {
+            (id == "id-a").then(|| cn_account.clone())
+        })
+        .expect("同档位必须放行");
+        assert_eq!(ok, "id-a");
     }
 
     #[test]

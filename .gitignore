@@ -74,3 +74,7 @@ __pycache__/
 # 发版后验收（release-smoke）的本地运行产物：结果 JSON / 下载的安装包 / 日志。
 # CI 里由 upload-artifact 上传，不进仓库。
 artifacts/
+
+# 抓 GitHub API 时落在仓库根的临时快照（assets / prs / releases）：一次性的查询缓存，
+# 曾在核对分支与发版状态时被误留成未跟踪文件，有被 `git add -A` 误提交的风险。
+.*.tmp.json

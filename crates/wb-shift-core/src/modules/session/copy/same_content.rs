@@ -32,7 +32,7 @@ use std::path::PathBuf;
 const NO_TITLE_PLACEHOLDER: &str = "(无标题)";
 
 /// 索引里的一行：会话 id、展示标题、工作目录。
-type SessionRow = (String, String, String);
+pub(in crate::modules::session) type SessionRow = (String, String, String);
 
 /// 索引键：数据根 + 账号 uid（同一数据根下不同账号各有一份列表）。
 type IndexKey = (PathBuf, String);
@@ -66,6 +66,31 @@ impl SessionRowIndex {
         let rows = read_rows(paths, uid);
         self.entries.borrow_mut().push((key, rows.clone()));
         rows
+    }
+
+    /// 某数据根下某账号的**全部**会话行（复制预览按标题/目录找分歧副本用）。
+    ///
+    /// 与 [`Self::rows`] 同源同一份缓存：预览与执行看到的是同一批行，不会一边说
+    /// "没有同名副本"、另一边因为多扫到一行而新建。
+    pub(in crate::modules::session) fn all(
+        &self,
+        paths: &SessionPaths,
+        uid: &str,
+    ) -> Vec<SessionRow> {
+        self.rows(paths, uid)
+    }
+
+    /// 一条会话的（展示标题、工作目录）；该账号没有这一行时 `None`。
+    pub(in crate::modules::session) fn row(
+        &self,
+        paths: &SessionPaths,
+        uid: &str,
+        cid: &str,
+    ) -> Option<(String, String)> {
+        self.rows(paths, uid)
+            .into_iter()
+            .find(|row| row.0 == cid)
+            .map(|row| (row.1, row.2))
     }
 }
 

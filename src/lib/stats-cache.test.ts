@@ -251,3 +251,87 @@ describe("invalidateTokenStatisticsCache", () => {
     expect(readTokenStatisticsCache()).toBe(second);
   });
 });
+
+/**
+ * 失效的**代次校验**（T7-d）。
+ *
+ * 只清缓存值挡不住在途请求：请求 A 在途 → 用户手动刷新成功（缓存被清）→ A 才返回，
+ * 把**失效前发起**的旧结果写回缓存，下一次进页照样读到旧数字。修法是给缓存加一个
+ * 代次：每次失效 +1，请求发出时记下当时的代次，返回时代次变了就只把结果交给调用方。
+ */
+describe("缓存代次校验：失效前发出的在途请求不得复活缓存", () => {
+  it("积分统计：失效后旧的在途响应不写回缓存，但仍返回给调用方", async () => {
+    const stale = makeCreditStatistics(60_000);
+    const deferred = createDeferred<CreditStatistics>();
+    getCreditStatistics.mockReturnValueOnce(deferred.promise);
+
+    const pending = loadCreditStatistics(false); // 代次 N 时发出
+    invalidateCreditStatisticsCache(); // 手动刷新成功 → 缓存被清，代次 N+1
+    expect(readCreditStatisticsCache()).toBeNull();
+
+    deferred.resolve(stale);
+    // 不吞成功回调：等着这次响应的页面仍然要拿到数据。
+    await expect(pending).resolves.toBe(stale);
+    // 但绝不写回缓存。
+    expect(readCreditStatisticsCache()).toBeNull();
+  });
+
+  it("积分统计：失效后新发出的请求照常写缓存", async () => {
+    const stale = makeCreditStatistics(61_000);
+    const deferred = createDeferred<CreditStatistics>();
+    getCreditStatistics.mockReturnValueOnce(deferred.promise);
+
+    const pending = loadCreditStatistics(false);
+    invalidateCreditStatisticsCache();
+    deferred.resolve(stale);
+    await pending;
+    expect(readCreditStatisticsCache()).toBeNull();
+
+    const fresh = makeCreditStatistics(62_000);
+    getCreditStatistics.mockResolvedValueOnce(fresh);
+    await expect(loadCreditStatistics(false)).resolves.toBe(fresh);
+    expect(readCreditStatisticsCache()).toBe(fresh);
+  });
+
+  it("积分统计：多次失效后旧代次的响应依然不写缓存", async () => {
+    const stale = makeCreditStatistics(63_000);
+    const deferred = createDeferred<CreditStatistics>();
+    getCreditStatistics.mockReturnValueOnce(deferred.promise);
+
+    const pending = loadCreditStatistics(true);
+    invalidateCreditStatisticsCache();
+    invalidateCreditStatisticsCache();
+
+    deferred.resolve(stale);
+    await pending;
+    expect(readCreditStatisticsCache()).toBeNull();
+  });
+
+  it("Token 统计：失效前的在途响应不写缓存", async () => {
+    const stale = makeTokenStatistics(64_000);
+    const deferred = createDeferred<TokenStatistics>();
+    getTokenStatistics.mockReturnValueOnce(deferred.promise);
+
+    const pending = loadTokenStatistics();
+    invalidateTokenStatisticsCache();
+
+    deferred.resolve(stale);
+    await expect(pending).resolves.toBe(stale);
+    expect(readTokenStatisticsCache()).toBeNull();
+    expect(isTokenStatisticsCacheFresh()).toBe(false);
+  });
+
+  it("两个 key 的代次互相独立（清积分缓存不影响 Token 缓存的正常写入）", async () => {
+    const tokenValue = makeTokenStatistics(65_000);
+    const pendingToken = createDeferred<TokenStatistics>();
+    getTokenStatistics.mockReturnValueOnce(pendingToken.promise);
+
+    const tokenRequest = loadTokenStatistics();
+    invalidateCreditStatisticsCache();
+    pendingToken.resolve(tokenValue);
+    await tokenRequest;
+
+    // Token 侧代次没变，照常写缓存。
+    expect(readTokenStatisticsCache()).toBe(tokenValue);
+  });
+});

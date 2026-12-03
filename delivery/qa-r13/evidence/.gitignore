@@ -1,0 +1,7 @@
+# 证据目录里的运行期沙箱不入库
+#
+# sbx-*/ 是手动跑 #[ignore] 用例（如 evidence_ownership_boundary_numbers）时自建的合成沙箱：
+# 里面的 .codebuddy/ 与 .workbuddy-shift/ 是**合成数据**（jsonl 正文 + sqlite），不是真实用户数据，
+# 但形状与真实目录一致，入库会误导后续审查（也会被 token 扫描脚本误报）。
+# 复现方式见 C-ignored-tests.md 的 R10_02B_EVIDENCE_HOME 命令。
+sbx-*/

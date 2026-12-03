@@ -248,7 +248,8 @@ describe("R7-07「清理全部已删除行」目标", () => {
       expect(target.deleteRow).toBe(true);
       // 行指纹来自列表里的 updatedAt；列表未带 rowGuard 时回退 deletedAt: 0。
       expect(target.rowGuard).toEqual({ updatedAt: 2, deletedAt: 0 });
-      expect(target.variant).toBe("cn");
+      // 不发 variant：后端按请求级档位选 root，跨档错配会让软删行误报 row-not-found。
+      expect("variant" in target).toBe(false);
     }
   });
 

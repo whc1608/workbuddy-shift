@@ -866,16 +866,20 @@ fn sync_rejects_forced_overwrite_when_verdict_is_unknown() {
     // 模拟强行以覆盖模式执行。
     let forged = session_link::save_preview_token(
         &paths,
-        live_preview_binding(
+        live_preview_binding(PreviewInput {
             group,
-            source_member,
-            target_member,
-            &source_content,
-            &target_content,
-            &baseline,
-            SyncVerdict::Unknown,
-            &PreviewArchiveState::default(),
-        ),
+            source: Side {
+                member: source_member,
+                content: &source_content,
+            },
+            target: Side {
+                member: target_member,
+                content: &target_content,
+            },
+            baseline: &baseline,
+            verdict: SyncVerdict::Unknown,
+            archive: &PreviewArchiveState::default(),
+        }),
     )
     .unwrap();
 
@@ -1800,4 +1804,31 @@ fn sync_leaves_both_ledgers_untouched() {
         target_interruptions_before,
         "同步不得改写目标的中断记录"
     );
+}
+
+/// R6-07 写入点 2/4：同步成功后给目标写归属交接（边界之前的历史归来源账号）。
+///
+/// 先把复制阶段写下的索引删掉，这样剩下的条目只可能来自**同步**这条路径；
+/// 同时验证重复同步不会把段追加成两段（替换语义）。
+#[test]
+fn sync_records_usage_origin_for_the_target() {
+    let env = ready_env("sync-origin");
+    let (group_id, token, target_id) = fast_forward_scene(&env);
+    let store_root = env.paths().store_root.clone();
+    std::fs::remove_file(crate::modules::usage_origin::file_path(&store_root)).unwrap();
+
+    let report = sync(
+        &env,
+        "uid-b",
+        &[selection(&group_id, &token, SyncMode::FastForward)],
+    );
+    assert_eq!(report["synced"].as_array().unwrap().len(), 1, "{report}");
+
+    let index = crate::modules::usage_origin::OriginIndex::load_at(&store_root);
+    let entry = index
+        .entry(crate::modules::usage_origin::NS_WORKBUDDY_CN, &target_id)
+        .expect("同步必须写归属交接");
+    assert_eq!(entry.segments.len(), 1, "单次同步只补一段");
+    assert_eq!(entry.segments[0].uid, "uid-a", "历史必须归来源账号");
+    assert!(!entry.heuristic, "显式写入不是启发式");
 }

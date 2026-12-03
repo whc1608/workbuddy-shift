@@ -101,10 +101,23 @@ export function notifySwitchResult({
   const syncedItems = syncReport?.synced ?? [];
   const skippedItems = syncReport?.skipped ?? [];
   const syncErrors = syncReport?.errors ?? [];
+  const syncNotAttempted = syncReport?.notAttempted ?? [];
   if (syncedItems.length > 0) parts.push(`已同步 ${syncedItems.length} 个会话`);
   if (skippedItems.length > 0) parts.push(`跳过 ${skippedItems.length} 个会话`);
   if (syncErrors.length > 0) parts.push(`会话同步失败 ${syncErrors.length} 个`);
   if (res.backup) parts.push(`备份: ${res.backup}`);
+  // 归档补齐（issue #61）：已归档 / 待同步 / 跳过分别计数——只报总数会让用户以为
+  // 「跳过的也归档了」。没有该回执（未勾选）时整段不出现。
+  const archiveReport = res.sessionArchive;
+  const archivedItems = archiveReport?.archived ?? [];
+  const archivePending = archiveReport?.pending ?? [];
+  const archiveSkipped = archiveReport?.skipped ?? [];
+  const archivedCount = archivedItems.filter((item) => !item.noop).length;
+  const archiveNoopCount = archivedItems.length - archivedCount;
+  if (archivedCount > 0) parts.push(`已补齐归档 ${archivedCount} 个会话`);
+  if (archiveNoopCount > 0) parts.push(`${archiveNoopCount} 个会话本来已归档`);
+  if (archivePending.length > 0) parts.push(`待同步 ${archivePending.length} 个会话`);
+  if (archiveSkipped.length > 0) parts.push(`跳过 ${archiveSkipped.length} 个会话（归档）`);
   // 成功清理：临时备份已回收，不再展示可还原路径；待清理项单独提示，不写进成功文案。
   toast.success(`已切换至「${nickname}」`, {
     description: parts.length ? parts.join("；") : `${variantAppName(accountVariant(account))} 已重启为目标账号。`,
@@ -177,8 +190,75 @@ export function notifySwitchResult({
       description: "没有收到同步结果：当前版本可能不支持同步会话，或本次切换没有重启应用。",
     });
   }
-  if (syncReport?.needsRecovery) {
+  // 批次级问题导致没有执行的副本（issue #62）：「没跑」不是「失败」，一个字节都没被写。
+  // 用 info 单独说明，避免用户把「成功 N + 失败 M」之间的差额当成悄悄消失的副本。
+  if (syncNotAttempted.length > 0) {
+    const reasons = [
+      ...new Set(
+        syncNotAttempted
+          .map((item) => item.message)
+          .filter((message): message is string => Boolean(message)),
+      ),
+    ];
+    toast.info(`${syncNotAttempted.length} 个副本未执行（不是失败）`, {
+      description: reasons.length
+        ? reasons.join("；")
+        : "前序目标遇到批次级问题，这些副本没有被改动；处理完前面的问题后可重试。",
+    });
+  }
+  // 未完成的会话写入：判定（`needsRecovery`）一字不变，只是措辞按后端给的
+  // `recoveryKind` 分级——「下次同步会自动重试」的现场不该弹红色告警。
+  const syncNeedsRecovery = Boolean(syncReport?.needsRecovery);
+  const recoveryKind = syncReport?.recoveryKind;
+  const retryableRecovery = syncReport?.retryableRecovery ?? 0;
+  // 可重试的未完成写入：新后端用 `recoveryKind` 说明「只剩可重试的」，旧后端只有
+  // `retryableRecovery` 条数。两者归并成**同一条** info，同一次操作不弹两条。
+  const retryableOnly = syncNeedsRecovery
+    ? recoveryKind === "retryable"
+    : retryableRecovery > 0;
+  if (retryableOnly) {
+    // 瞬时 IO / 本轮刚产生、还没来得及收敛的写入：下次同步开头会先恢复，用户无需动手。
+    toast.info("有写入会在下次同步自动完成", {
+      description:
+        retryableRecovery > 0
+          ? `${retryableRecovery} 项上次未完成的写入已标记为可重试，下次同步会自动处理`
+          : "上次有一项写入还没完成，下次同步会自动重试",
+    });
+  } else if (syncNeedsRecovery) {
+    // `recoveryKind` 缺失（旧后端）也走这一支：缺省按 blocking 处理是**保守回退**——
+    // 宁可多弹一条 error，也不能把必须人工处理的现场说成「会自动重试」。
     toast.error("有会话同步没有完成", {
+      description: "已保留操作记录与备份，下次切换会先恢复；恢复完成前不会再改动目标账号的内容。",
+    });
+  }
+  // 归档补齐里没做成的那部分：待同步是「来源还没归档」（不是错误），跳过与失败必须给原因，
+  // 否则用户只看到「已补齐归档 1 个」，不知道剩下的为什么没动。
+  const archiveSessionLabel = (sourceSessionId?: string) =>
+    sourceSessionId
+      ? sessions.find((known) => known.id === sourceSessionId)?.title || sourceSessionId
+      : "全部会话";
+  const archiveIssues = [
+    ...(archiveReport?.errors ?? []).map(
+      (item) => `${archiveSessionLabel(item.sourceSessionId)}：${item.error}`,
+    ),
+    ...archiveSkipped.map((item) => `${archiveSessionLabel(item.sourceSessionId)}：${item.reason}`),
+  ];
+  if (archiveIssues.length > 0) {
+    if ((archiveReport?.errors ?? []).length > 0) {
+      toast.error("部分会话没有补齐归档", { description: archiveIssues.join("；") });
+    } else {
+      toast.warning("有会话没有补齐归档（已跳过）", { description: archiveIssues.join("；") });
+    }
+  }
+  if (archivePending.length > 0) {
+    toast.warning("有会话等来源归档后再同步", {
+      description: archivePending
+        .map((item) => `${archiveSessionLabel(item.sourceSessionId)}：${item.reason}`)
+        .join("；"),
+    });
+  }
+  if (archiveReport?.needsRecovery) {
+    toast.error("有归档写入没有完成", {
       description: "已保留操作记录与备份，下次切换会先恢复；恢复完成前不会再改动目标账号的内容。",
     });
   }
@@ -193,6 +273,7 @@ export function notifySwitchResult({
   const temporaryFiles = dedupeTemporaryFiles([
     ...(copyReport?.temporaryFiles ?? []),
     ...(syncReport?.temporaryFiles ?? []),
+    ...(archiveReport?.temporaryFiles ?? []),
     ...(res.sessionRecovery?.temporaryFiles ?? []),
   ]);
   const pendingFiles = temporaryFiles.filter((item) => item.state === "cleanupPending");

@@ -87,10 +87,14 @@ pub(super) fn unfinished_writes_detail(writes: &[Operation]) -> String {
 }
 
 /// restart=false 时携带写入意图：显式拒绝对应的会话操作（不静默丢弃，design §4.1）。
+///
+/// `has_archive` 是 issue #61 的归档补齐开关：它同样只在「关闭 App → 写会话 → 写认证 →
+/// 启动」这条链路里有意义，`restart=false` 时必须一并拒绝而不是悄悄忽略。
 pub(super) fn reject_session_writes_without_restart(
     has_copy: bool,
     has_sync: bool,
-) -> (Option<Value>, Option<Value>) {
+    has_archive: bool,
+) -> (Option<Value>, Option<Value>, Option<Value>) {
     let copy = has_copy.then(|| json!({ "error": COPY_WITHOUT_RESTART_MESSAGE }));
     let sync = has_sync.then(|| {
         json!({
@@ -99,5 +103,16 @@ pub(super) fn reject_session_writes_without_restart(
             "errors": [{ "error": SYNC_WITHOUT_RESTART_MESSAGE }],
         })
     });
-    (copy, sync)
+    // 回执形状与成功路径一致（空数组 + 一条 error），前端不必为拒绝分支写第二套解析。
+    let archive = has_archive.then(|| {
+        json!({
+            "attempted": 0,
+            "archived": [],
+            "pending": [],
+            "skipped": [],
+            "errors": [{ "error": ARCHIVE_WITHOUT_RESTART_MESSAGE }],
+            "temporaryFiles": [],
+        })
+    });
+    (copy, sync, archive)
 }

@@ -11,6 +11,9 @@ use wb_shift_core::modules::{session, switch};
 ///
 /// `syncSelections` 与 HTTP 端同形（`[{groupId, previewToken, mode}]`）。
 ///
+/// `archiveClaimed` 是**可选**的（issue #61 方案 2）：缺省 / `null` / `false` 都保持原语义
+/// ——只认领、不补齐归档。前端只有在确认页勾选了那一个选项时才传 `true`。
+///
 /// async + spawn_blocking：切换中关闭/启动 WorkBuddy 会阻塞数十秒，
 /// 若在同步 command（主线程）执行会卡死整个 UI（loading 遮罩无法渲染）。
 #[tauri::command(rename_all = "camelCase")]
@@ -21,6 +24,7 @@ pub async fn switch_account(
     share_sessions: Option<bool>,
     copy_session_ids: Option<Vec<String>>,
     sync_selections: Option<Value>,
+    archive_claimed: Option<bool>,
 ) -> Result<Value, String> {
     if account_id.trim().is_empty() {
         return Err("缺少 accountId".to_string());
@@ -31,6 +35,8 @@ pub async fn switch_account(
     // 入参形状由 core 校验（缺 groupId / previewToken / mode 一律拒绝）；这里只做透传，
     // 不在命令层做业务判定。
     let sync_selections = session::parse_sync_selections(sync_selections.as_ref())?;
+    // 缺省即关闭：本次只有一个布尔，宿主不替用户做决定（偏好只影响前端预勾选）。
+    let archive_claimed = archive_claimed.unwrap_or(false);
     // 切换流程会 move 走 app（进度回调），复位要用的句柄先留一份。
     #[cfg(desktop)]
     let rearm_app = app.clone();
@@ -45,6 +51,7 @@ pub async fn switch_account(
             share_sessions,
             &copy_ids,
             &sync_selections,
+            Some(archive_claimed),
         )
     })
     .await

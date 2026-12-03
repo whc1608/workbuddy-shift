@@ -24,10 +24,21 @@
 
 mod content;
 mod content_repair;
+pub mod legacy_import;
 mod link_store;
 mod operation_log;
 mod preview;
 mod sync_decision;
+
+// 旧版关联导入（issue #58）：只服务于「一次性迁移」，不进任何热路径。
+pub use legacy_import::{
+    apply as legacy_import_apply, detect as legacy_import_detect,
+    dismiss_notice as legacy_import_dismiss_notice,
+    notice_dismissed as legacy_import_notice_dismissed, pending_import as legacy_import_pending,
+    preview as legacy_import_preview, LegacyDetect, LegacyGroupClass, LegacyGroupPreview,
+    LegacyImportContext, LegacyImportOptions, LegacyImportPreview, LegacyImportReport,
+    LegacyImportSummary, LegacyNamespacePeek, PendingImport,
+};
 
 // 本模块的 re-export 只服务本 crate（`session` / `session_backup` 等模块），没有跨 crate 使用者，
 // 因此内部项一律 `pub(crate)`；只有其它模块的单测仍按旧路径 `session_link::X` 取的少数项保留 pub
@@ -40,11 +51,12 @@ pub(crate) use content::{
 #[cfg(test)]
 pub(crate) use content::real_read_count;
 pub(crate) use content::{
-    full_digest_of, line_digest_of, normalize_jsonl, normalize_jsonl_masking_with_latest,
-    normalize_jsonl_with_latest, normalize_last_incomplete, read_content_snapshot,
-    read_content_snapshot_masking, read_content_snapshot_masking_diag, to_hex, total_digest_of,
-    ContentDiagnostic, ContentSnapshot, ContentState, DroppedLine, ListFacts, NormalizedContent,
-    ReadPolicy, RepairSummary, NORMALIZATION_VERSION, SESSION_ID_MARKER,
+    full_digest_of, is_ordered_prefix, line_digest_of, normalize_jsonl,
+    normalize_jsonl_masking_with_latest, normalize_jsonl_with_latest, normalize_last_incomplete,
+    read_content_snapshot, read_content_snapshot_masking, read_content_snapshot_masking_diag,
+    to_hex, total_digest_of, ContentDiagnostic, ContentSnapshot, ContentState, DroppedLine,
+    ListFacts, NormalizedContent, ReadPolicy, RepairSummary, NORMALIZATION_VERSION,
+    SESSION_ID_MARKER,
 };
 // 单测专用：按策略读取的诊断入口（生产只用 `read_content_snapshot_masking_diag`）。
 #[cfg(test)]

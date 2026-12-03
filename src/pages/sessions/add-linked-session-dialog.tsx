@@ -18,12 +18,20 @@ import {
 import type {
   AccountMeta,
   Session,
+  SessionCopyPlan,
+  SessionCopyPreview,
   SessionGroupClient,
   WbVariant,
 } from "@/lib/types";
 import { accountVariant, variantLabel } from "@/lib/variant";
 import { useAccountsStore } from "@/stores/accounts";
 import { LINKED_TREE_MIN_H } from "./constants";
+import {
+  linkedCopyBusyLabel,
+  linkedCopyMigrateHint,
+  linkedCopyPrimaryLabel,
+  linkedCopySubmitSummary,
+} from "./add-linked-copy-labels";
 import { shouldAskToDrop, skippedLineNotes, type DamagedLineHint } from "./damaged-line-confirm";
 import { SkipDamagedLineDialog } from "./skip-damaged-line-dialog";
 import {
@@ -92,6 +100,22 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
    */
   const [copyMemory, setCopyMemory] = useState(false);
   /**
+   * 复制 / 迁移预览（issue #59）：后端判定"这次会复用还是新增"以及逐条能否迁移。
+   *
+   * `null` = 还没有可展示的判定（未选目标 / 未勾选 / 插件客户端不适用 / 预览失败）。
+   * 预览只读且**不阻断**复制：拿不到判定时仍可照旧复制，后端执行时会逐条再校验。
+   */
+  const [copyPreview, setCopyPreview] = useState<SessionCopyPreview | null>(null);
+  /** 预览请求代号：勾选变化很快，晚到的旧结果不得覆盖新判定。 */
+  const previewRequestId = useRef(0);
+  /**
+   * 用户逐条勾选「迁移」的会话（默认空 = 只复制）。
+   *
+   * 只有 `migration.allowed` 的项能进这个集合：预览变化时按最新判定重建，绝不让一个
+   * 已经变成"待核验"的会话继续留在迁移勾选里。
+   */
+  const [migrateIds, setMigrateIds] = useState<Set<string>>(new Set());
+  /**
    * 「跳过坏行」的二次确认（方案 T1d 第 3 条）：`null` = 没有待确认项。
    *
    * 只有后端诊断能被 `parseDamagedLine` 解析出**行号 + 该行字节数**且不是末行时才置位；
@@ -153,6 +177,9 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
     setSessionsError("");
     setSelected(new Set());
     setExpanded(new Set());
+    // 换来源账号 = 换一批会话：预览判定与迁移勾选全部作废（旧 id 在新来源里没有意义）。
+    setCopyPreview(null);
+    setMigrateIds(new Set());
     requestId.current += 1;
     setSessionsLoading(false);
     const account = workbuddyAccounts.find((item) => item.id === id);
@@ -177,6 +204,8 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
     setSelected(new Set());
     setExpanded(new Set());
     setCopyMemory(false);
+    setCopyPreview(null);
+    setMigrateIds(new Set());
     setSourceAccountId(prefill.sourceAccountId);
     setTargetAccountId(prefill.targetAccountId);
     setOpen(true);
@@ -215,11 +244,51 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
     setExpanded(new Set());
     // 换来源账号 = 换一份工作记忆：勾选状态回到默认（不勾），避免误带上一份记忆。
     setCopyMemory(false);
+    setCopyPreview(null);
+    setMigrateIds(new Set());
     setOpen(true);
   }
   function toggleSession(id: string) {
     setSelected((prev) => toggleSessionSelection(prev, id));
   }
+  function toggleMigrate(id: string) {
+    setMigrateIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+  /**
+   * 拉一次复制预览（只读）。
+   *
+   * 只对 WorkBuddy 生效：插件侧走 `copyLinkedSessions`，既没有"复用还是新增"的判定，
+   * 也没有迁移能力。勾选集合、来源或目标任一变化都重算，用户看到的就是最新现场。
+   */
+  useEffect(() => {
+    const id = ++previewRequestId.current;
+    if (!open || client !== "workbuddy" || !sourceAccountId || !targetAccountId || selected.size === 0) {
+      setCopyPreview(null);
+      setMigrateIds(new Set());
+      return;
+    }
+    void api
+      .previewSessionCopy(targetAccountId, [...selected], sourceAccountId)
+      .then((preview) => {
+        if (previewRequestId.current !== id) return;
+        setCopyPreview(preview);
+        const allowed = new Set(
+          preview.items.filter((item) => item.migration.allowed).map((item) => item.id),
+        );
+        setMigrateIds((prev) => new Set([...prev].filter((sid) => allowed.has(sid))));
+      })
+      .catch(() => {
+        if (previewRequestId.current !== id) return;
+        // 预览失败不阻断复制：只是不展示判定与迁移入口（执行时后端仍逐条校验）。
+        setCopyPreview(null);
+        setMigrateIds(new Set());
+      });
+  }, [open, client, sourceAccountId, targetAccountId, selected]);
   function toggleGroup(ids: string[]) {
     setSelected((prev) => toggleGroupSelection(prev, ids));
   }
@@ -312,9 +381,11 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
     setBusy(true);
     setAuxBlocked(null);
     try {
-      const report = await api.copySessionsCross(sourceAccount.id, targetAccountId, [...selected], ignoreAux, copyMemory, dropDamagedLines);
+      const report = await api.copySessionsCross(sourceAccount.id, targetAccountId, [...selected], ignoreAux, copyMemory, dropDamagedLines, [...migrateIds]);
       const copied = report.copied?.length ?? 0;
       const alreadyLinked = report.alreadyLinked?.length ?? 0;
+      // 迁移项单独计数：用户勾了迁移就必须看到"已搬走、原账号不再显示"，否则会以为没生效。
+      const migrated = report.migrated?.length ?? 0;
       const errors = report.errors ?? [];
       const targetName = targetAccount ? displayName(targetAccount) : "目标账号";
       // 拦路的坏行：只有本次**没有**带跳过开关时才问一次。带过开关还失败说明问题不在
@@ -326,11 +397,16 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
           retry: () => void copyAndLinkWorkbuddy(ignoreAux, true),
         });
       }
-      // 同一份报告可能同时含已复制、已存在与失败项：各分支各自提示，互不隐藏。
+      // 同一份报告可能同时含已复制、已迁移、已存在与失败项：各分支各自提示，互不隐藏。
       if (copied > 0) toast.success(`已复制 ${copied} 个会话到「${targetName}」并建立关联`);
+      if (migrated > 0) {
+        toast.success(`已迁移 ${migrated} 个会话到「${targetName}」`, {
+          description: "迁移后原账号不再显示这些会话（内容是同一份，没有复制出第二份）。",
+        });
+      }
       if (alreadyLinked > 0) toast.info(`「${targetName}」已存在 ${alreadyLinked} 个会话的副本，未重复复制`);
       if (errors.length > 0 && !dropHit) {
-        const allFailed = copied === 0 && alreadyLinked === 0;
+        const allFailed = copied === 0 && alreadyLinked === 0 && migrated === 0;
         toast.error(allFailed ? "复制失败" : "部分会话复制失败", {
           description: errors.map((item) => `${sessions.find((session) => session.id === item.id)?.title || item.id}：${item.error}`).join("；"),
         });
@@ -357,18 +433,18 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
           toast.info(`已向「${targetName}」追加 ${report.memory.appendedLines} 行工作记忆`);
         }
       }
-      if (copied === 0 && alreadyLinked === 0 && recovered === 0 && errors.length === 0 && !report.needsRecovery) {
+      if (copied === 0 && alreadyLinked === 0 && migrated === 0 && recovered === 0 && errors.length === 0 && !report.needsRecovery) {
         toast.error("复制并关联失败", report.error ? { description: report.error } : undefined);
       }
       // 关窗换代后，结果已经提示过；不要把新打开的弹窗关掉，也不要清掉新一次执行的 busy。
       if (copyRequestId.current !== copyId) {
-        if (copied > 0 || alreadyLinked > 0) onDone();
+        if (copied > 0 || alreadyLinked > 0 || migrated > 0) onDone();
         return;
       }
       // 有成功复制，或没有 errors 的已存在副本：关闭并刷新。纯失败留在弹窗。
       // 有待确认的「跳过坏行」时先不关：确认框要压在同一个上下文上——关掉再弹，
       // 用户会搞不清这一行是哪次复制的，取消后也没有可回退的位置。
-      if (!dropHit && (copied > 0 || recovered > 0 || (alreadyLinked > 0 && errors.length === 0 && !report.canIgnoreAux))) {
+      if (!dropHit && (copied > 0 || migrated > 0 || recovered > 0 || (alreadyLinked > 0 && errors.length === 0 && !report.canIgnoreAux))) {
         closeAndConsume();
         onDone();
       }
@@ -388,12 +464,16 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
     }
   }
   // 页脚摘要固定带目标账号名：摘要随勾选数与目标变化，执行前就能确认去向。
+  // 勾了迁移就是**破坏性语义**（源账号不再显示），摘要与主按钮都改称「迁移」——
+  // 否则勾选框的唯一可见差异就是陷阱（文案见 ./add-linked-copy-labels）。
+  const migrateCount = migrateIds.size;
+  const migrateHint = linkedCopyMigrateHint(migrateCount);
   const summarySub = !sourceAccount
     ? "先选择来源账号"
     : !targetAccount
       ? "再选择目标账号"
       : selected.size > 0
-        ? `复制并关联到「${displayName(targetAccount)}」`
+        ? linkedCopySubmitSummary(displayName(targetAccount), migrateCount)
         : `勾选要复制到「${displayName(targetAccount)}」的会话`;
   return <>
     <Dialog open={open} onOpenChange={openChange}>
@@ -409,7 +489,7 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
       </DialogHeader>
       {busy && <div className="absolute inset-0 z-50 flex flex-col items-center justify-center gap-3 rounded-lg bg-background/85 backdrop-blur-sm">
         <Loader2 className="size-8 animate-spin text-primary" />
-        <p className="text-sm font-medium">正在复制并关联…</p>
+        <p className="text-sm font-medium">{linkedCopyBusyLabel(migrateCount)}</p>
         <p className="max-w-xs text-center text-xs text-muted-foreground">正在处理中，请勿关闭窗口</p>
       </div>}
       <div className="flex min-h-0 flex-col gap-3 overflow-x-hidden overflow-y-auto">
@@ -452,6 +532,41 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
           {/* 没有可用目标账号时选择器是禁用的，必须在这里说清原因（否则用户只看到灰掉的控件）。 */}
           {targetHint && <p className="text-xs text-muted-foreground">{targetHint}</p>}
         </div>
+        {/* 复制 / 迁移预览（issue #59）：把"这次会复用还是新增""能不能迁移"摊在提交按钮之前。 */}
+        {copyPreview && copyPreview.supported && copyPreview.items.length > 0 && (
+          <div className="min-w-0 space-y-1.5">
+            <p className="text-xs font-medium">这次会怎样</p>
+            <p className="text-xs text-muted-foreground">{copyPlanSummary(copyPreview.summary)}</p>
+            <ul className="max-h-[min(10rem,28vh)] space-y-1 overflow-y-auto pr-1">
+              {copyPreview.items.map((item) => (
+                <li key={item.id} className="flex min-w-0 items-start gap-2 text-xs">
+                  <span className={COPY_PLAN_CLASS[item.plan]}>{COPY_PLAN_LABEL[item.plan]}</span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate font-medium">{item.title}</span>
+                    <span className="block text-muted-foreground">{item.reason}</span>
+                  </span>
+                  {item.migration.allowed && (
+                    <label className="flex shrink-0 items-center gap-1 text-xs">
+                      <Checkbox
+                        checked={migrateIds.has(item.id)}
+                        disabled={busy}
+                        onCheckedChange={() => toggleMigrate(item.id)}
+                        aria-label={`迁移「${item.title}」到目标账号`}
+                      />
+                      <span>迁移</span>
+                    </label>
+                  )}
+                </li>
+              ))}
+            </ul>
+            {copyPreview.summary.migratable > 0 && (
+              <p className="text-xs text-warning">
+                勾选「迁移」的会话会搬到目标账号：<span className="font-medium">迁移后原账号不再显示它</span>
+                （不勾则照旧复制，两边各留一份）。
+              </p>
+            )}
+          </div>
+        )}
         <div className="min-w-0 space-y-1.5"><p className="text-xs font-medium">附加内容</p>
           <label className="flex min-w-0 items-start gap-2 text-xs">
             <Checkbox
@@ -479,11 +594,11 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
       <DialogFooter className="shrink-0 sm:justify-between">
         <div className="min-w-0 space-y-0.5">
           <div className="text-sm font-medium">已选 {selected.size} 个会话</div>
-          <div className="text-xs text-muted-foreground">{summarySub}</div>
+          <div className="text-xs text-muted-foreground">{summarySub}{migrateHint && <span className="text-warning"> · {migrateHint}</span>}</div>
         </div>
         <div className="flex shrink-0 gap-2">
           <Button variant="outline" onClick={() => openChange(false)} disabled={busy}>取消</Button>
-          <DemoAction><Button onClick={() => void copyAndLink()} disabled={busy || !sourceAccount || !targetAccountId || sourceAccount.id === targetAccountId || selected.size === 0}>{busy ? <Loader2 className="animate-spin" /> : <Link2 />}{busy ? "处理中…" : "复制并关联"}</Button></DemoAction>
+          <DemoAction><Button onClick={() => void copyAndLink()} disabled={busy || !sourceAccount || !targetAccountId || sourceAccount.id === targetAccountId || selected.size === 0}>{busy ? <Loader2 className="animate-spin" /> : <Link2 />}{busy ? "处理中…" : linkedCopyPrimaryLabel(migrateCount)}</Button></DemoAction>
         </div>
       </DialogFooter>
     </DialogContent>
@@ -501,6 +616,40 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
       }}
     />
   </>;
+}
+
+/**
+ * 预览分类的中文标签与配色。
+ *
+ * 后端只下发稳定枚举（`reuse` / `expected_new` / `needs_review`），文案与配色由前端决定：
+ * 「待核验」一律用告警色，避免用户把它读成"没问题"。
+ */
+const COPY_PLAN_LABEL: Record<SessionCopyPlan, string> = {
+  reuse: "复用",
+  expected_new: "新增",
+  needs_review: "待核验",
+};
+
+const COPY_PLAN_CLASS: Record<SessionCopyPlan, string> = {
+  reuse: "shrink-0 rounded border border-success-border bg-success-soft px-1.5 py-0.5 text-success-foreground",
+  expected_new: "shrink-0 rounded border border-primary-border bg-primary-soft px-1.5 py-0.5 text-primary-soft-foreground",
+  needs_review: "shrink-0 rounded border border-warning-border bg-warning-soft px-1.5 py-0.5 text-warning",
+};
+
+/**
+ * 预览汇总的一句话摘要（页脚与预览区共用同一份口径）。
+ *
+ * 只列出非零项：三条全为 0 时返回空串，调用方据此不渲染这一行。
+ */
+export function copyPlanSummary(summary: SessionCopyPreview["summary"]): string {
+  const total = summary.reuse + summary.expectedNew + summary.needsReview;
+  if (total === 0) return "";
+  const parts = [
+    summary.reuse > 0 ? `复用 ${summary.reuse}` : "",
+    summary.expectedNew > 0 ? `新增 ${summary.expectedNew}` : "",
+    summary.needsReview > 0 ? `待核验 ${summary.needsReview}` : "",
+  ].filter((part) => part !== "");
+  return `共 ${total} 条：${parts.join(" · ")}`;
 }
 
 /**

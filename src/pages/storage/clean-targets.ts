@@ -19,7 +19,6 @@
  *    （`undefined` / `NaN` / `±Infinity`）在构造期就被折成 `0`，绝不进入请求体。
  */
 
-import { normalizeVariant } from "@/lib/variant";
 import type { StorageCleanTarget, StorageRowGuard, StorageSession } from "@/lib/types";
 
 /** 两种已拍板的批量语义：删会话（含数据库行）/ 只清残留文件。 */
@@ -59,7 +58,16 @@ export function resolveRowGuard(session: StorageSession): StorageRowGuard {
   return { updatedAt, deletedAt };
 }
 
-/** 单条会话的 `sessionPaths` target：行指纹 + 存在的子项路径。 */
+/**
+ * 单条会话的 `sessionPaths` target：行指纹 + 存在的子项路径。
+ *
+ * **不发 `variant`**（虽然类型上是可选）：后端按 `target.variant ?? 请求级 variant`
+ * 决定去哪个 root 查行（`storage/clean/paths.rs` 的 `plan_session_paths`），而前端把
+ * `session.variant` 归一化时会把未知值强制成 `"cn"`，一旦与 paths 实际来源档位不一致，
+ * 软删行会被误判 `row-not-found`（行删不掉，且文案还会说「本来就没有数据库行」）。
+ * 「同一次清理只作用于一个档位」由请求级 `variant` 绑定，这里省略字段让后端用它；
+ * 跨档批量将来再显式传。
+ */
 export function sessionPathsTarget(
   session: StorageSession,
   mode: SessionCleanMode,
@@ -67,7 +75,6 @@ export function sessionPathsTarget(
   return {
     kind: "sessionPaths",
     id: session.id,
-    variant: normalizeVariant(session.variant),
     deleteRow: mode === "deleteRow",
     rowGuard: resolveRowGuard(session),
     paths: session.entries

@@ -1,6 +1,6 @@
 {
   "name": "workbuddy-shift-win32-x64",
-  "version": "0.7.4",
+  "version": "0.8.0",
   "description": "workbuddy-shift platform binary (win32-x64)",
   "os": [
     "win32"

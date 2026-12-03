@@ -222,13 +222,19 @@ export function useSessionActions({
    *
    * 只把 `behind` 组放进候选（纯逻辑在 `../sync-all`）：没有候选时直接提示，不弹一个
    * 「0 个组」的确认框 —— 那只会让用户以为按钮坏了。
+   *
+   * 「无法判定先后」的组同样不在候选里，但提示必须把它们数出来：否则用户只知道「没有需要
+   * 同步的组」，不知道有几个组其实是**判不了**（issue #62），也就不会去打开它确认。
    */
   function requestSyncAll(groups: readonly SyncAllCandidateGroup[]) {
     if (actionBusy) return;
     const candidates = selectSyncAllCandidates(groups);
     if (candidates.groupCount === 0) {
       toast.info("没有需要同步的会话组", {
-        description: "当前客户端的关联组都已是最新，或存在分歧需要打开该组手动选择保留哪一份。",
+        description:
+          candidates.unverifiableGroupCount > 0
+            ? `有 ${candidates.unverifiableGroupCount} 个组无法判定先后（副本缺少可验证的配对基线或正文读不出），请打开这些组人工确认；其余关联组都已是最新。`
+            : "当前客户端的关联组都已是最新，或存在分歧需要打开该组手动选择保留哪一份。",
       });
       return;
     }

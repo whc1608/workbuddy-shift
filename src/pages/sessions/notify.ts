@@ -1,6 +1,6 @@
 import { toast } from "sonner";
 
-import type { SessionGroupClient, WbVariant } from "@/lib/types";
+import type { SessionGroupClient, SessionSyncNotAttemptedItem, WbVariant } from "@/lib/types";
 import { variantLabel } from "@/lib/variant";
 
 /**
@@ -35,6 +35,16 @@ export interface SyncToastReport {
   skipped?: unknown[];
   errors?: { error: string }[];
   needsRecovery?: boolean;
+  /**
+   * `needsRecovery` 为真时的细分口径（与切号对话框的 `sessionSync.recoveryKind` 同一契约）：
+   *
+   * - `"blocking"`：必须人工处理（关系表/操作日志损坏、中间产物被改动）；
+   * - `"retryable"`：只剩可重试的未完成写入，下次同步会自动重试，不需要用户动手。
+   *
+   * 缺省按 `blocking` 处理：插件内核与旧后端没有该字段，保守起来宁可多弹一条 error，
+   * 也不能把必须人工处理的现场说成「会自动重试」。
+   */
+  recoveryKind?: "blocking" | "retryable";
   temporaryFiles?: { reason: string }[];
   restartedVariants?: WbVariant[];
   restartedEditor?: boolean;
@@ -45,13 +55,21 @@ export interface SyncToastReport {
   groups?: { groupId: string; title: string; targetCount: number }[];
   /** 跨组批量同步：整组跳过的原因（最多展示 2 条，其余只报数量）。 */
   skippedGroups?: { groupId: string; title: string; reasonCode: string; message: string }[];
+  /**
+   * 跨组批量同步：因批次级问题**没有执行**的副本（不是失败）。
+   *
+   * 只出现「成功 N + 失败 M」时，中间那道差额（`notAttempted`）没有任何解释，用户会以为
+   * 那部分副本悄悄消失了。这里只用于补一条 **info**，绝不参与失败计数；本模块只读 `message`，
+   * 所以按 `Partial` 收（缺字段时给兜底说明，不为一条提示强行要求 core 的完整形状）。
+   */
+  notAttempted?: Partial<SessionSyncNotAttemptedItem>[];
 }
 
 /**
  * 把一次同步结果翻译成按展示顺序排列的提示列表。
  *
- * 顺序固定为：成功 → 单条跳过 → 整组跳过 → 失败 → 待恢复 → 宿主重开失败 → 空态。
- * 空态只在「什么都没发生」时出现（成功/跳过/失败/待恢复都没有），否则会盖住真实结论。
+ * 顺序固定为：成功 → 单条跳过 → 整组跳过 → 未执行（info）→ 失败 → 待恢复 → 宿主重开失败 → 空态。
+ * 空态只在「什么都没发生」时出现（成功/跳过/未执行/失败/待恢复都没有），否则会盖住真实结论。
  */
 export function buildSyncToasts(report: SyncToastReport, targetName?: string): SyncToast[] {
   const toasts: SyncToast[] = [];
@@ -60,14 +78,15 @@ export function buildSyncToasts(report: SyncToastReport, targetName?: string): S
   const errors = report.errors ?? [];
   const groups = report.groups ?? [];
   const skippedGroups = report.skippedGroups ?? [];
+  const notAttempted = report.notAttempted ?? [];
   const editorLabel = report.client === "jetbrains" ? "JetBrains IDE" : "VS Code";
   const restartHint = report.restartedVariants?.length
     ? `，已重新打开 ${report.restartedVariants.map(variantLabel).join("、")}`
     : report.restartedEditor ? `，已重新打开 ${editorLabel}` : "";
   if (synced > 0) {
     const isBatch = groups.length > 0;
-    // 覆盖组数按**实际同步成功的条目**去重统计：写盘途中出错会 `break`，后面未执行的组
-    // 不该被算成「已覆盖」（`groups` 是准备阶段的清单，不等于真正写过的组）。
+    // 覆盖组数按**实际同步成功的条目**去重统计：`groups` 是准备阶段的清单，不等于真正写过的
+    // 组——批次级问题会让后面的目标进 `notAttempted`，那些组一个字节都没被写。
     const coveredGroups = new Set(
       (report.synced ?? []).flatMap((item) => (item.groupId ? [item.groupId] : [])),
     ).size || groups.length;
@@ -94,6 +113,24 @@ export function buildSyncToasts(report: SyncToastReport, targetName?: string): S
       description: `${reasons.join("；")}${rest}`,
     });
   }
+  if (notAttempted.length > 0) {
+    // 「没执行」不是「失败」：这些副本一个字节都没被写过。只报「成功 N + 失败 M」时，
+    // 中间那道差额没有任何解释（issue #62），所以单独给一条 info，并保留 core 给的原因。
+    const reasons = [
+      ...new Set(
+        notAttempted
+          .map((item) => item.message)
+          .filter((message): message is string => Boolean(message)),
+      ),
+    ];
+    toasts.push({
+      tone: "info",
+      title: `${notAttempted.length} 个副本未执行（不是失败）`,
+      description: reasons.length
+        ? reasons.join("；")
+        : "前序目标遇到批次级问题，这些副本没有被改动；处理完前面的问题后可重试。",
+    });
+  }
   if (errors.length > 0) {
     toasts.push({
       tone: "error",
@@ -102,10 +139,17 @@ export function buildSyncToasts(report: SyncToastReport, targetName?: string): S
     });
   }
   if (report.needsRecovery) {
+    // 判定不变（`needsRecovery` 仍为真就说明现场没收敛），但等级按后端的细分口径走：
+    // 「下次同步会自动重试」的写入不该弹红色告警。缺省（含插件内核 / 旧后端）仍按
+    // `blocking` 保守回退——只有后端明确说 retryable 才降为 info。
+    const retryable = report.recoveryKind === "retryable";
     toasts.push({
-      tone: "error",
-      title: "会话操作待恢复",
-      description: report.temporaryFiles?.map((item) => item.reason).join("；") || "已保留恢复所需材料。",
+      tone: retryable ? "info" : "error",
+      title: retryable ? "有写入会在下次同步自动完成" : "会话操作待恢复",
+      description: retryable
+        ? report.temporaryFiles?.map((item) => item.reason).join("；") ||
+          "上次有一项写入还没完成，下次同步会自动重试"
+        : report.temporaryFiles?.map((item) => item.reason).join("；") || "已保留恢复所需材料。",
     });
   }
   if (report.editorError) {
@@ -115,7 +159,14 @@ export function buildSyncToasts(report: SyncToastReport, targetName?: string): S
       description: report.editorError,
     });
   }
-  if (synced === 0 && skipped === 0 && skippedGroups.length === 0 && errors.length === 0 && !report.needsRecovery) {
+  if (
+    synced === 0 &&
+    skipped === 0 &&
+    skippedGroups.length === 0 &&
+    notAttempted.length === 0 &&
+    errors.length === 0 &&
+    !report.needsRecovery
+  ) {
     toasts.push({ tone: "info", title: "当前没有需要同步的副本" });
   }
   return toasts;

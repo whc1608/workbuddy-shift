@@ -528,16 +528,20 @@ fn sync_identical_verdict_never_writes_body() {
     );
     let forged = session_link::save_preview_token(
         &paths,
-        live_preview_binding(
-            g,
-            source_member,
-            target_member,
-            &source_content,
-            &target_content,
-            &baseline,
-            SyncVerdict::Identical,
-            &PreviewArchiveState::default(),
-        ),
+        live_preview_binding(PreviewInput {
+            group: g,
+            source: Side {
+                member: source_member,
+                content: &source_content,
+            },
+            target: Side {
+                member: target_member,
+                content: &target_content,
+            },
+            baseline: &baseline,
+            verdict: SyncVerdict::Identical,
+            archive: &PreviewArchiveState::default(),
+        }),
     )
     .unwrap();
     for mode in [SyncMode::Overwrite, SyncMode::FastForward] {

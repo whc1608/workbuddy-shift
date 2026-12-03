@@ -12,6 +12,7 @@ const TokenStatsPage = lazy(() => import("@/pages/token-stats"));
 const SettingsPage = lazy(() => import("@/pages/settings"));
 const StoragePage = lazy(() => import("@/pages/storage"));
 import { AppIconMark } from "@/components/product-marks";
+import { LegacyImportNotice } from "@/components/legacy-import-notice";
 import { Badge } from "@/components/ui/badge";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -135,6 +136,8 @@ function Layout() {
     // 提醒条在 `ok` 档位返回 null，此时外层只剩一个 flex-1 子元素，高度与布局与原来完全一致。
     <div className="flex h-screen min-h-0 flex-col overflow-hidden bg-background">
       <WebviewDegradedNotice insetForTitleBar={hasUnifiedTitleBar} />
+      {/* 旧版关联数据的一次性提示（issue #58）：只读检测、可「稍后再看」，绝不自动写入。 */}
+      <LegacyImportNotice insetForTitleBar={hasUnifiedTitleBar} />
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {hasUnifiedTitleBar ? (
           <div

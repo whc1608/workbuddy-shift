@@ -345,6 +345,115 @@
         assert_eq!(saved.groups.len(), 1);
     }
 
+    /// 写一份真实形态的会话正文（`projects/<sessionId>.jsonl`），返回 `(字节, 行数)`。
+    ///
+    /// 用真实布局而不是随便一个临时文件：批量删除的断言是「正文一字不变」，
+    /// 只有真的落在 `member_snapshot` / `read_list_snapshot` 会读的位置才有意义。
+    fn batch_body(projects: &Path, session_id: &str, seed: usize) -> (Vec<u8>, usize) {
+        let text = format!(
+            "{}\n{}\n{}\n",
+            json!({"type": "user", "sessionId": session_id, "text": format!("问题 {seed}")}),
+            json!({"type": "assistant", "sessionId": session_id, "text": format!("回答 {seed}")}),
+            json!({"type": "user", "sessionId": session_id, "text": format!("追问 {seed}")}),
+        );
+        let bytes = text.into_bytes();
+        std::fs::write(projects.join(format!("{session_id}.jsonl")), &bytes).unwrap();
+        let lines = String::from_utf8_lossy(&bytes).lines().count();
+        (bytes, lines)
+    }
+
+    /// 会话表里的行数（证明「只删管理关系，不动会话行」）。
+    fn batch_session_rows(data_root: &Path) -> usize {
+        let conn = rusqlite::Connection::open(data_root.join("workbuddy.db")).unwrap();
+        conn.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get::<_, usize>(0))
+            .unwrap()
+    }
+
+    /// issue #54 批量删除的**内容侧**不变量：删 3 组里的 2 组之后，
+    /// 剩余组数正确、被删组成员不再出现、**未删组的正文与消息数一字不变**，
+    /// 且所有成员的会话行与正文文件都还在（只是解除了关联）。
+    #[test]
+    fn batch_delete_leaves_every_session_body_and_row_untouched() {
+        let store = TempStore::new("batch-delete-bodies");
+        store.create_sessions_table(&store.paths.data_root);
+        let projects = store.paths.data_root.join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+
+        // 三组，每组两个成员（组内多成员才能说明「一次解绑整组」而不是「删一条记录」）。
+        let mut groups = Vec::new();
+        let mut bodies: Vec<(String, Vec<u8>, usize)> = Vec::new();
+        for group_index in 0..3usize {
+            let mut members = Vec::new();
+            for slot in 0..2usize {
+                let uid = format!("uid-{group_index}-{slot}");
+                let member = stored_member(&format!("m-{uid}"), &uid, MemberState::Active);
+                store.add_session_row(&store.paths.data_root, &member.session_id, &uid, None);
+                let (bytes, lines) =
+                    batch_body(&projects, &member.session_id, group_index * 10 + slot);
+                bodies.push((member.session_id.clone(), bytes, lines));
+                members.push(member);
+            }
+            let pair = pair_base(
+                &members[0].member_id,
+                &members[1].member_id,
+                &format!("base-{group_index}"),
+            );
+            groups.push(LinkGroup {
+                id: format!("g-{group_index}"),
+                variant: WbVariant::Cn,
+                created_at: 1,
+                members,
+                pair_bases: vec![pair],
+            });
+        }
+        store.seed(groups);
+        let revision_before = store.store().revision;
+        let rows_before = batch_session_rows(&store.paths.data_root);
+
+        let outcome = delete_groups_at_test(&store.paths, &["g-0", "g-1"]);
+
+        assert_eq!(outcome.deleted, ["g-0", "g-1"]);
+        assert!(outcome.not_found.is_empty());
+        assert_eq!(outcome.removed_members, 4, "两组共四个成员一起解除关联");
+
+        let saved = store.store();
+        // 剩余组数：3 - 2 = 1，且只剩没被选中的那一组。
+        assert_eq!(saved.groups.len(), 1);
+        assert_eq!(saved.groups[0].id, "g-2");
+        // 未删组的成员与配对基线一字不动。
+        assert_eq!(saved.groups[0].members.len(), 2);
+        assert_eq!(saved.groups[0].pair_bases.len(), 1);
+        assert_eq!(saved.groups[0].pair_bases[0].baseline_ref, "base-2");
+        // 被删组的成员不再出现在任何组里。
+        for uid in ["uid-0-0", "uid-0-1", "uid-1-0", "uid-1-1"] {
+            assert!(
+                saved
+                    .groups
+                    .iter()
+                    .all(|group| group.members.iter().all(|item| item.uid != uid)),
+                "{uid} 仍留在关联表里"
+            );
+        }
+        // revision 只推进一次（整批一次写盘），且删完仍满足存储不变量。
+        assert_eq!(saved.revision, revision_before + 1);
+        assert!(session_link::validate_store(&saved).is_ok());
+
+        // 正文与消息数：一个字节都不许变（包含被删组的成员——删除只解除管理关系）。
+        for (session_id, before_bytes, before_lines) in &bodies {
+            let path = projects.join(format!("{session_id}.jsonl"));
+            let after_bytes = std::fs::read(&path)
+                .unwrap_or_else(|error| panic!("{session_id} 的正文被删了：{error}"));
+            assert_eq!(&after_bytes, before_bytes, "{session_id} 的正文被改写了");
+            assert_eq!(
+                String::from_utf8_lossy(&after_bytes).lines().count(),
+                *before_lines,
+                "{session_id} 的消息数变了"
+            );
+        }
+        // 会话行一条不少：批量删除不碰账号库。
+        assert_eq!(batch_session_rows(&store.paths.data_root), rows_before);
+    }
+
     #[test]
     fn batch_delete_rejects_invalid_scope_combinations() {
         let ids = vec!["g-1".to_string()];

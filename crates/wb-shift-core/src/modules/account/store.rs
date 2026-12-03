@@ -61,6 +61,15 @@ pub fn save_accounts(accounts: &[Value]) -> std::io::Result<()> {
     save_accounts_to_path(&accounts_file(), accounts)
 }
 
+/// 写回**指定**账号库文件（原子写）。
+///
+/// 与 [`save_accounts`] 同一份实现（父目录自动创建 + 原子写），供「路径由调用方注入」的
+/// 场景使用：原位重登（`relogin::apply_relogin_at`）的沙箱与单测必须写到临时文件，
+/// 否则会踩到真实账号库。不要在别处另写一份 `serde_json::to_string_pretty` + 写文件。
+pub fn save_accounts_at(path: &Path, accounts: &[Value]) -> std::io::Result<()> {
+    save_accounts_to_path(path, accounts)
+}
+
 /// 按 id 或 uid 查找账号。
 pub fn find_account(account_id: &str) -> Option<Value> {
     find_account_in(&load_accounts(), account_id)
@@ -68,6 +77,11 @@ pub fn find_account(account_id: &str) -> Option<Value> {
 
 /// 按 id 覆盖；id 缺失或未命中时按 uid 回退覆盖，仍未命中则补 id 追加。
 pub fn upsert_account(updated: &Value) -> std::io::Result<()> {
+    // 单测注入点：见文件末尾的 [`fail_injection`]。`#[cfg(test)]` 保证生产构建里没有这段。
+    #[cfg(test)]
+    if fail_injection::consume() {
+        return Err(std::io::Error::other("单测注入的账号库写入失败"));
+    }
     let mut accounts = load_accounts();
     upsert_account_in(&mut accounts, updated);
     save_accounts(&accounts)
@@ -127,8 +141,30 @@ pub(super) fn upsert_account_in(accounts: &mut Vec<Value>, updated: &Value) {
 }
 
 /// 删除账号（按 id）。
+///
+/// 删除成功后清掉该账号的进程内待落盘凭据（[`crate::modules::refresh::discard_pending_credentials`]）：
+/// 账号已经不在了，这条缓存既不会再被采用，也不会自己消失，只会在下次排查「这个账号到底用
+/// 哪一代令牌」时多出一条无法解释的状态；不清就一直留到进程退出（上界是「每账号 1 条」，
+/// `HashMap` insert 覆盖，所以不是泄漏，但仍是脏状态）。
+///
+/// 键的构造规则与写侧同源 —— `refresh::account_identity`：`id` 优先、回退 `uid`。因此这里
+/// 必须拿**整条记录**去算键，不能只把 `account_id` 字符串传下去：删除只按 `id` 匹配，
+/// 而缓存当初可能是按 `uid` 落的（记录那时还没有 `id`）。
+///
+/// 查记录用 `id` 精确匹配（与 [`delete_account_from_path`] 同一判据），不用 [`find_account`]
+/// 的「id 或 uid」口径：后者在「A 的 uid 恰好等于 B 的 id」这条脏数据上会先命中 A，
+/// 清掉的是 A 的缓存、B 的那条反而留下。
 pub fn delete_account(account_id: &str) -> Result<(), String> {
-    delete_account_from_path(&accounts_file(), account_id)
+    let removed = load_accounts()
+        .into_iter()
+        .find(|account| account.get("id").and_then(Value::as_str) == Some(account_id));
+    delete_account_from_path(&accounts_file(), account_id)?;
+    // 只有盘上确实删掉了才清：删除失败（账号不存在 / 写盘失败）时账号还在，
+    // 缓存还得留给它下一次落盘用。
+    if let Some(removed) = removed {
+        crate::modules::refresh::discard_pending_credentials(&removed);
+    }
+    Ok(())
 }
 
 /// 导入本机当前账号（从该档位的登录态文件读取）。
@@ -137,4 +173,62 @@ pub fn import_local(variant: WbVariant) -> Result<Value, String> {
         .ok_or("未读取到本地 WorkBuddy 登录信息")?;
     let saved = save_collected_account(acc).map_err(|e| e.to_string())?;
     Ok(account_meta(&saved))
+}
+
+/// 单测用的「下一次落盘失败」注入点（生产不编译）。
+///
+/// 为什么需要它：刷新成功但账号库写不进去是本轮要修的一类真实故障（磁盘满、权限、
+/// 杀软占用），而它**无法**用临时目录可靠复现。把注入点收敛在 [`upsert_account`] 的
+/// 唯一入口上，被测的仍是真实的「读改写 → 有界重试 → 失败反馈」链路。
+///
+/// 计数器是 `AtomicUsize`，用例串行使用（`refresh::tests::lock_env` 已串行化进程级
+/// 环境与沙箱）；用例结束时必须调用 [`clear`] 复位，避免污染后续用例。
+///
+/// 位置必须在文件末尾：`clippy::items_after_test_module` 不接受「`cfg(test)` 模块之后
+/// 还有生产 item」。
+#[cfg(test)]
+pub(crate) mod fail_injection {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static FAIL_NEXT_SAVES: AtomicUsize = AtomicUsize::new(0);
+
+    /// 让接下来的 `count` 次 `upsert_account` 直接失败。
+    pub(crate) fn fail_next_saves(count: usize) {
+        FAIL_NEXT_SAVES.store(count, Ordering::SeqCst);
+    }
+
+    /// 复位注入点。
+    pub(crate) fn clear() {
+        FAIL_NEXT_SAVES.store(0, Ordering::SeqCst);
+    }
+
+    /// 还剩多少次注入的失败没被消费（用例据此断言「重试有界」：注入 10 次、只消费 3 次）。
+    pub(crate) fn remaining() -> usize {
+        FAIL_NEXT_SAVES.load(Ordering::SeqCst)
+    }
+
+    /// 消费一次注入：返回 `true` 表示本次写入应当失败。
+    ///
+    /// 这里刻意用 `compare_exchange` 手写递减，而不用 `fetch_update` / `try_update`：
+    /// 前者自 rustc 1.99 起报 deprecated（`-D warnings` 下直接编译失败，CI 用 1.100），
+    /// 后者的更名版在 MSRV 1.95 上还不存在。手写版本两边都能编，语义与
+    /// `fetch_update(.., |left| left.checked_sub(1)).is_ok()` 逐字等价：
+    /// 只有「读到的值 ≥ 1 且成功换成 −1」才算消费成功。
+    pub(crate) fn consume() -> bool {
+        let mut current = FAIL_NEXT_SAVES.load(Ordering::SeqCst);
+        loop {
+            if current == 0 {
+                return false;
+            }
+            match FAIL_NEXT_SAVES.compare_exchange(
+                current,
+                current - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
 }

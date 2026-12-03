@@ -31,21 +31,25 @@ fn live_token(env: &Env, group_id: &str, verdict: SyncVerdict) -> String {
         &source_member.member_id,
         &target_member.member_id,
     );
-    let binding = live_preview_binding(
+    let binding = live_preview_binding(PreviewInput {
         group,
-        source_member,
-        target_member,
-        &source_content,
-        &target_content,
-        &baseline,
+        source: Side {
+            member: source_member,
+            content: &source_content,
+        },
+        target: Side {
+            member: target_member,
+            content: &target_content,
+        },
+        baseline: &baseline,
         verdict,
-        &preview_archive_state(
+        archive: &preview_archive_state(
             &paths,
             &source_member.session_id,
             &paths,
             &target_member.session_id,
         ),
-    );
+    });
     session_link::save_preview_token(&paths, binding).expect("凭据应可保存")
 }
 

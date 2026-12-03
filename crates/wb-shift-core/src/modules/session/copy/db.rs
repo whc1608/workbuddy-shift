@@ -306,6 +306,35 @@ pub(in crate::modules::session) fn ensure_row_copyable(
     Ok(())
 }
 
+/// 一次复制写库的全部输入。
+///
+/// **字段名自带方向**：`source_*` 一侧只读（`source_paths` 关的是源库、`source_session_id`
+/// 找的是源行、`source_uid` 定的是源归属），`target_*` 一侧只写。这是本结构体存在的
+/// 唯一理由——平铺参数时 `source_paths` 与 `target_paths` 类型相同且相邻，写反等于
+/// 从目标库读源行、把副本写回源库。
+pub(in crate::modules::session) struct CopyRowInput<'a> {
+    /// 源档（跨档时只读连接读源行）。
+    pub source_paths: &'a SessionPaths,
+    /// 目标档（写入目标行）。
+    pub target_paths: &'a SessionPaths,
+    /// 源会话 id（用它找源行）。
+    pub source_session_id: &'a str,
+    /// 目标会话 id（用它建目标行）。
+    pub target_session_id: &'a str,
+    /// 源账号 uid（读哪一行、判归属）。
+    pub source_uid: &'a str,
+    /// 目标账号 uid（给目标行写哪个 `user_id`）。
+    pub target_uid: &'a str,
+    /// 显式忽略附属账本（用量 + 中断记录都不搬）。
+    pub ignore_aux: bool,
+    /// 搬历史消耗（`session_usage`）。
+    pub copy_usage: bool,
+    /// 搬中断记录。
+    pub copy_interruptions: bool,
+    /// 本次实际写入的那份正文的最新记录时间戳（算 `last_activity_at` 用）。
+    pub body_latest_at: Option<i64>,
+}
+
 /// 在 workbuddy.db 中把源会话行复制为新 id（动态列，覆盖 id/user_id/时间戳）。
 ///
 /// 跨档时源行与目标行分属两个库：源行从 `source_paths` 读取（跨档用只读连接），
@@ -324,24 +353,39 @@ pub(in crate::modules::session) fn ensure_row_copyable(
 /// 不在这里回读目标文件：目标文件此时可能已被客户端改动，回读会引入 TOCTOU；
 /// `None` 表示拿不到（本次没有内存副本、正文没有时间戳），退回沿用源值。
 ///
-/// 参数过多的豁免（`clippy::too_many_arguments`）：这些都是「一次复制写库」的显式输入
-/// （两侧档位、两个身份、两个 session id、账本开关、正文时间），打包成结构体只会让
-/// 18 处调用点各写一份临时字面量、把「哪个字段是目标侧」藏起来。影响面仅限本 crate；
-/// 与 `exec/backup.rs::create_sync_backup` 同口径。后续若再加输入，改为 `CopyRowInput`
-/// 结构体一次收口（届时三处生产调用点一起改）。
-#[allow(clippy::too_many_arguments)]
+/// # 参数分组的由来
+///
+/// 曾经是 10 个平铺参数、靠 clippy 的 `too_many_arguments` 豁免（R13 技术债轮
+/// 登记），当时全库共 21 处调用点（生产 2 处：`copy/plan_execute.rs` 的写入阶段、
+/// `recovery.rs` 的重放；用例 19 处，全在 `session/tests/copy.rs`）。本轮按当时的
+/// 「后续计划」收成 [`CopyRowInput`]，签名降到 2 个（`input` 一项 + 返回），豁免删除。
+/// **调用点总数不变（21 处）**，只是从「位置参数」改成「按字段名构造」。
+///
+/// **被收掉的风险**：`source_paths` 与 `target_paths` 原本同类型相邻——写反等于从目标库
+/// 读源行、把副本写回源库，源会话被覆盖；`source_uid` / `target_uid` 与
+/// `source_session_id` / `target_session_id`（旧名 `cid` / `new_cid`）四者原本全是 `&str`
+/// 且两两相邻，写反编译通过：前一对写反会把副本归到源账号名下（列表里看得见但归错号），
+/// 后一对写反会「用源 id 找新行」，直接落到 `SourceRowMissing`（能拦住一半）。三个 `bool`
+/// 相邻同理，写反是静默的账本偏差。现在方向由字段名承载（`source_*` 只读 / `target_*`
+/// 只写），换序在语法上写不出来。
+/// 原有兜底不变：`session/tests/copy.rs` 的跨档复制用例断言「目标库有行 + 源库行不变」，
+/// R6-08 用例逐个开关断言账本内容。
 pub(in crate::modules::session) fn insert_session_copy(
-    source_paths: &SessionPaths,
-    target_paths: &SessionPaths,
-    new_cid: &str,
-    cid: &str,
-    source_uid: &str,
-    target_uid: &str,
-    ignore_aux: bool,
-    copy_usage: bool,
-    copy_interruptions: bool,
-    body_latest_at: Option<i64>,
+    input: CopyRowInput<'_>,
 ) -> Result<DbCopyOutcome, String> {
+    let CopyRowInput {
+        source_paths,
+        target_paths,
+        // 局部沿用改造前的短名，正文里的 SQL 列注释因此无需改动。
+        source_session_id: cid,
+        target_session_id: new_cid,
+        source_uid,
+        target_uid,
+        ignore_aux,
+        copy_usage,
+        copy_interruptions,
+        body_latest_at,
+    } = input;
     let dst_db = target_paths.workbuddy_db();
     if !dst_db.is_file() {
         return Ok(DbCopyOutcome::NoDb);
@@ -513,18 +557,15 @@ pub(in crate::modules::session) fn insert_session_copy(
 ///   而副本里没有任何东西在跑，一律写 `completed`。
 ///
 /// 用「保留集合取反」而不是另立「运行中白名单」：白名单会漏掉 `Pending` 这类合法默认值
-/// 和未来新增状态。非文本值（含 NULL）原样返回。
+/// 和未来新增状态。非文本值（含 NULL）原样返回。命中判定走 [`status_matches`]，与
+/// `sync/wait.rs::source_settled_for_normalize` 同一份口径（`trim` + 大小写不敏感）。
 pub(in crate::modules::session) fn normalize_copy_row_status(
     value: rusqlite::types::Value,
 ) -> rusqlite::types::Value {
     let rusqlite::types::Value::Text(text) = &value else {
         return value;
     };
-    let status = text.trim();
-    let is_preserved = SETTLED_ROW_STATUSES
-        .iter()
-        .any(|preserved| status.eq_ignore_ascii_case(preserved));
-    if is_preserved {
+    if status_matches(text, &SETTLED_ROW_STATUSES) {
         return value;
     }
     rusqlite::types::Value::Text("completed".to_string())

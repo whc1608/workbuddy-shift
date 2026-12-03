@@ -1,9 +1,15 @@
-//! 存储扫描的**手动基准**（默认 `#[ignore]`，不进 CI 门禁）。
+//! 存储扫描的**手动基准**（默认 `#[ignore]`，且需要显式开关 `WB_SHIFT_STORAGE_BENCH=1`）。
 //!
 //! 跑法：
 //! ```text
-//! cargo test -p wb-shift-core storage_bench -- --ignored --nocapture --test-threads=1
+//! export WB_SHIFT_STORAGE_BENCH=1                       # Git Bash / sh
+//! $env:WB_SHIFT_STORAGE_BENCH = 1                       # PowerShell
+//! cargo test -p wb-shift-core storage_bench_before_after -- --ignored --nocapture --test-threads=1
 //! ```
+//!
+//! 预期耗时：本机实测 **约 38s**（合成 20,301 个文件 + 每个口径跑 3 次取最小值），机器慢时
+//! 按 50s 估。这就是它留在 `#[ignore]` 后面的原因：常规回归要秒级反馈，半分钟会把整套测试
+//! 拖慢一个数量级。
 //!
 //! 目的：给出改造前 / 改造后的**真实毫秒数**与**走盘文件数 / 整树遍历次数**，用于第三轮
 //! 第 6 条的验收对照（干跑数据不得写进交付说明）。夹具是 `std::env::temp_dir()` 下自建的
@@ -25,6 +31,26 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+/// 手动基准的准入门槛：值必须恰好是 `1`。
+///
+/// 跟随仓库既有开关的命名风格（`WB_SHIFT_STORAGE_ASSUME_CLIENT_EXITED` 等），语义是
+/// 「明确说了要跑，才跑」——开关不是可选的装饰，它挡住的是 50s 的合成建树与两轮全量扫描。
+const BENCH_GATE_ENV: &str = "WB_SHIFT_STORAGE_BENCH";
+
+/// 没设开关时的提示：说清**为什么留在 ignore**、**怎么手动跑**、**预期多久**。
+const BENCH_GATE_HINT: &str = "\
+storage_bench_before_after 是手动基准，需要显式开关才会执行（本机实测约 38s，不进常规回归）。
+
+怎么跑：
+      export WB_SHIFT_STORAGE_BENCH=1        # Git Bash / sh
+      $env:WB_SHIFT_STORAGE_BENCH = 1        # PowerShell
+      cargo test -p wb-shift-core storage_bench_before_after -- --ignored --nocapture --test-threads=1
+
+为什么保留 #[ignore]：它要造 20,301 个文件的合成树、每个口径跑 3 次，本机实测约 38s；
+          常规 cargo test 需要秒级反馈，放进去会把整套测试拖慢一个数量级。
+为什么没设开关就直接失败（而不是静默跳过）：跳过会让 `cargo test -- --ignored` 把它报成
+          「通过」，而一个真实毫秒数都没量出来 —— 那正是最难发现的假绿。";
 
 /// 账号 UUID 目录数 × 每目录文件数 = 主体文件量（要构造出 2 万级文件）。
 const ACCOUNTS: usize = 46;
@@ -234,9 +260,15 @@ fn category_bytes(scan: &Value, id: &str) -> u64 {
         .unwrap_or(0)
 }
 
+// 保留 `#[ignore]`：本机实测约 38s（合成 20,301 文件 + 每口径 3 次），不能进常规回归。
+// 手动跑法见文件头与 `BENCH_GATE_HINT`：`WB_SHIFT_STORAGE_BENCH=1` + `-- --ignored --nocapture`。
 #[test]
-#[ignore = "手动基准：需要合成 2 万级文件的目录树，跑法见文件头注释"]
+#[ignore = "手动基准（本机约 38s）：需设 WB_SHIFT_STORAGE_BENCH=1，跑法见文件头注释"]
 fn storage_bench_before_after() {
+    // 准入门槛：没显式点名要跑就硬失败（静默跳过 = `--ignored` 报通过而没量任何数字）。
+    if std::env::var(BENCH_GATE_ENV).ok().as_deref() != Some("1") {
+        panic!("{}", BENCH_GATE_HINT);
+    }
     let _guard = super::fixture::lock_snapshot();
     let base = std::env::temp_dir().join(format!("wb-storage-bench-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);

@@ -166,8 +166,14 @@ fn has_json_entries(dir: &Path) -> bool {
 ///
 /// 基线文件同样算痕迹：基线代表既有的关联关系，主文件缺失只能是异常现场，
 /// 不能当成首次使用重建空表（design §2）。
+///
+/// **旧版关联导入的中间态是已知例外**（`legacy-import-pending.json`）：导入按两阶段提交，
+/// 基线先落盘、主表最后提交，中断时必然出现「有基线、没主表」。那个标记文件说明这些基线
+/// 的来由，属于可解释现场——照旧判成痕迹会让主文件一旦缺失就整库不可写，用户只能手工删文件
+/// 才能恢复（而删掉的恰好是他刚导入的同步进度）。因此只在**没有**该标记时用基线判痕迹；
+/// 导入自身在重启后重跑同一份旧数据即可补齐，不会覆盖任何已有组。
 fn has_unfinished_traces(paths: &SessionPaths) -> bool {
-    if has_json_entries(&paths.baselines_dir()) {
+    if !paths.legacy_import_pending_file().is_file() && has_json_entries(&paths.baselines_dir()) {
         return true;
     }
     let dir = paths.operations_dir();

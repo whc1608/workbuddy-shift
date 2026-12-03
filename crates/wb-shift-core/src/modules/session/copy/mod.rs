@@ -16,10 +16,12 @@ mod db;
 mod db_spaces;
 mod entry;
 mod memory;
+mod migrate;
 mod pinned;
 mod plan;
 mod plan_execute;
 mod plan_prepare;
+mod preview;
 mod repair;
 mod same_content;
 
@@ -27,13 +29,21 @@ pub(in crate::modules::session) use body::*;
 pub(in crate::modules::session) use db::*;
 pub(in crate::modules::session) use db_spaces::*;
 pub use entry::{
-    copy_sessions_cross, copy_sessions_cross_opts, copy_sessions_for_switch,
-    copy_sessions_for_switch_opts, CopyOptions,
+    copy_sessions_cross, copy_sessions_cross_opts, copy_sessions_cross_opts_with_migrate,
+    copy_sessions_for_switch, copy_sessions_for_switch_opts,
+    copy_sessions_for_switch_opts_with_migrate, session_copy_preview, session_copy_preview_cross,
+    CopyOptions,
 };
 pub(in crate::modules::session) use memory::*;
+pub(in crate::modules::session) use migrate::*;
 pub(in crate::modules::session) use pinned::*;
+// 复制编排上下文与单会话结果：`preview` / `migrate` 与单测都要构造/读取它们，
+// 统一从这里转出（三个类型都定义在 `plan.rs`）。
+// 「已关联」的来源标记（`existing` / `claimedNow`）：归档补齐只认本次新认领的一对。
+pub(in crate::modules::session) use plan::{ClaimSource, CopyContext, CopyOutcome};
 pub(in crate::modules::session) use plan_execute::*;
 pub(in crate::modules::session) use plan_prepare::*;
+pub(in crate::modules::session) use preview::*;
 // 源正文兜底（严格校验失败时的容错修复）：只被 `copy_one_session` 调用。
 pub(in crate::modules::session) use repair::repair_source_snapshot;
 // 复制前的内容级去重（issue #22）：目标账号已有同标题 / 同目录 / 同正文的未关联会话时
@@ -44,5 +54,12 @@ pub(in crate::modules::session) use same_content::{
 // 单测注入入口 / 测试夹具：生产路径走同模块的公开入口与内部编排，这里只为 `session::tests` 转出。
 #[allow(unused_imports)]
 pub(in crate::modules::session) use entry::{
-    copy_sessions_cross_at_with_options, copy_sessions_for_switch_at_with_options, CopySide,
+    copy_sessions_cross_at_with_options, copy_sessions_cross_at_with_options_and_migrate,
+    copy_sessions_for_switch_at_with_options, copy_sessions_for_switch_at_with_options_and_migrate,
+    session_copy_preview_at, CopySide,
 };
+// 会话行索引：迁移 / 预览单测要直接构造 `CopyContext`（生产路径由 `run_copy` 自己建）。
+// `cfg(test)` 门控而不是 `allow(unused_imports)`：lib 构建里它确实没有调用方，
+// 用门控表达"只给单测"，也避免加宽 lint 抑制的棘轮。
+#[cfg(test)]
+pub(in crate::modules::session) use same_content::SessionRowIndex;

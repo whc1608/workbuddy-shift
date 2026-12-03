@@ -89,16 +89,28 @@ pub fn atomic_write_bytes(path: &Path, content: &[u8]) -> std::io::Result<()> {
 // ---------------------------------------------------------------------------
 
 /// 把秒/毫秒/字符串时间戳统一为毫秒；无效返回 None。对照 server.py `_norm_ts`。
+///
+/// **0 / 负数 / 非有限值一律视为「没有这个时间」**（issue #202）：上游把「未设置」写成
+/// `0` 的情况真实存在（`refreshExpiresAt: 0`、`expiresAt: 0`），旧实现把 0 乘 1000 后
+/// 当成有效时刻返回，于是「本次响应给的有效期」会被一个占位 0 顶掉，账号被判成
+/// 早已过期或永不过期——两种都错。负数同理；`NaN` / `inf` 转 `i64` 会静默变 0，
+/// 因此必须在转换前挡掉。
 pub fn norm_ts(v: Option<&Value>) -> Option<i64> {
-    let mut ts: i64 = match v {
-        Some(Value::String(s)) => s.trim().parse::<f64>().ok()? as i64,
-        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64))?,
+    let raw: f64 = match v {
+        Some(Value::String(s)) => s.trim().parse::<f64>().ok()?,
+        Some(Value::Number(n)) => n.as_f64()?,
         _ => return None,
     };
-    if ts < 10_000_000_000 {
-        ts *= 1000; // 秒 → 毫秒
+    if !raw.is_finite() || raw <= 0.0 {
+        return None;
     }
-    Some(ts)
+    let ts = if raw < 10_000_000_000.0 {
+        raw * 1000.0 // 秒 → 毫秒
+    } else {
+        raw
+    };
+    // `as i64` 对超大值饱和：这里只可能在脏数据上出现，返回饱和值比 panic 合适。
+    Some(ts as i64)
 }
 
 /// 旧格式（单 `exe` 字段）解析，CodeBuddy CN 应用缓存沿用该格式。

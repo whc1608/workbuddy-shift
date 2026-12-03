@@ -17,6 +17,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { displayName } from "@/lib/account-display";
+import { accountVariant } from "@/lib/variant";
 
 import type { AccountsPageController } from "../hooks/use-accounts-page";
 
@@ -28,6 +29,20 @@ export function AccountDialogs({ page }: { page: AccountsPageController }) {
   return (
     <>
       <OAuthLoginDialog open={page.oauthOpen} onOpenChange={page.setOauthOpen} variant={page.effectiveVariant ?? "cn"} />
+      {/*
+        「重新登录」复用同一个 OAuth 弹窗（R13 T1.4）：同一个扫码 / 轮询体验，差别只在
+        `reloginAccountId` —— 后端把采到的凭据写回这条记录，UID / 档位不一致时拒写并回错误。
+        档位取**该账号自己的档位**（不是页面当前档位），否则卡片与登录档位会打架。
+      */}
+      <OAuthLoginDialog
+        open={page.reloginTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) page.setReloginTarget(null);
+        }}
+        variant={page.reloginTarget ? accountVariant(page.reloginTarget) : (page.effectiveVariant ?? "cn")}
+        reloginAccountId={page.reloginTarget?.id}
+        reloginAccountName={page.reloginTarget ? displayName(page.reloginTarget) : undefined}
+      />
       <ExportAccountsDialog
         open={page.exportOpen}
         onOpenChange={page.setExportOpen}

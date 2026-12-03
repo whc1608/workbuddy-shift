@@ -59,6 +59,31 @@ describe("summarizeSkipped", () => {
     expect(summarizeSkipped(skipped)).toBe("4 个路径未通过形状 / 安全校验，未清理");
   });
 
+  it("missing 单独成句：文件是「执行前就没了」，不是被安全校验拦下", () => {
+    // 真实场景：分类明细里清日志，客户端允许在跑，日志正好被轮转掉。
+    const skipped: StorageCleanSkipped[] = [
+      { path: "logs/app-1.log", reason: "missing" },
+      { path: "logs/app-2.log", reason: "missing" },
+    ];
+    const note = summarizeSkipped(skipped);
+    expect(note).toBe("2 个路径在执行前已不存在（可能被客户端删除或日志轮转）");
+    // 关键：不能把「文件消失」归因成「未通过安全校验」。
+    expect(note).not.toContain("安全校验");
+    expect(note).not.toContain("未清理");
+  });
+
+  it("missing / 指纹不符 / 形状拦截三者互不吞并，按固定顺序各占一句", () => {
+    expect(
+      summarizeSkipped([
+        { path: "logs/x.log", reason: "missing" },
+        { path: "projects/ws/s1.jsonl", reason: "fingerprint-mismatch" },
+        { path: "../escape", reason: "out-of-root" },
+      ]),
+    ).toBe(
+      "1 个文件已变化（列表加载后被改动过），未清理；1 个路径在执行前已不存在（可能被客户端删除或日志轮转）；1 个路径未通过形状 / 安全校验，未清理",
+    );
+  });
+
   it("row-not-found + 文件已移走 → 说「已清理」，不能说「未清理」", () => {
     expect(
       summarizeSkipped([{ sessionId: "orphan", reason: "row-not-found" }], ["orphan"]),

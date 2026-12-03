@@ -52,6 +52,7 @@ use crate::modules::variant::WbVariant;
 // 会话业务的内部模块边界：路径（paths）、查询与数据库辅助（query）、复制（copy）、
 // 同步预览与计划（sync）、备份与执行（exec）、未完成操作恢复（recovery）。
 // 公共入口统一在下方 re-export，外部仍按 `session::` 使用。
+mod archive_claimed;
 mod copy;
 mod discard;
 mod exec;
@@ -62,8 +63,10 @@ mod run;
 mod sync;
 
 pub use copy::{
-    copy_sessions_cross, copy_sessions_cross_opts, copy_sessions_for_switch,
-    copy_sessions_for_switch_opts, CopyOptions,
+    copy_sessions_cross, copy_sessions_cross_opts, copy_sessions_cross_opts_with_migrate,
+    copy_sessions_for_switch, copy_sessions_for_switch_opts,
+    copy_sessions_for_switch_opts_with_migrate, session_copy_preview, session_copy_preview_cross,
+    CopyOptions,
 };
 pub use paths::{workbuddy_db_path, LinkNamespace, SessionPaths};
 use query::*;
@@ -83,6 +86,17 @@ pub(crate) use query::LiveSessionRows;
 pub(crate) use recovery::recover_pending_session_operations;
 pub use run::sync_sessions_cross;
 pub(crate) use run::sync_sessions_for_switch;
+// 同步报告 `needsRecovery` 的细分取值：聚合层（`session_groups::sync::carry_recovery_kind`）
+// 只需要认「blocking 优先」，所以这里只导出 `blocking` 一个（`retryable` 由判定处自己用）。
+// 判定仍只在 `run::recovery_report_fields` 定义一次，聚合层不重算。
+pub(crate) use run::RECOVERY_KIND_BLOCKING;
+// 认领后补齐归档（issue #61 方案 2）：只对「本次新认领」的会话对、且用户本次显式勾选时生效。
+// 单测注入版本（可注入路径、App 探针与「计划与写入之间」的钩子）不在这里再导出一次：
+// `session::tests` 是子模块，直接按 `super::archive_claimed::archive_claimed_sessions_at`
+// 取用即可（避免多一条 unused-imports 抑制）。
+pub use archive_claimed::{
+    archive_claimed_sessions, claimed_pairs_from_report, ClaimedSessionPair,
+};
 pub(crate) use sync::{group_any_alive, SyncSelection, REASON_PREVIEW_STALE};
 pub use sync::{parse_sync_selections, session_links_preview, session_links_preview_cross};
 
@@ -149,9 +163,34 @@ const ARCHIVE_TARGET_TERMINAL_STATUSES: [&str; 4] = ["completed", "error", "term
 /// 语义不同，不要合并成一个常量。
 const SETTLED_ROW_STATUSES: [&str; 4] = ["completed", "error", "terminated", "archived"];
 
+/// 判定一个**从库里读出的** `sessions.status` 是否命中给定取值集合。
+///
+/// 真实库（WorkBuddy 5.12.2）的列定义是 `status TEXT NOT NULL DEFAULT 'Completed'`（大写
+/// C），而客户端自己写入的行是全小写（872 行实测：`completed` 608 / `active` 130 /
+/// `error` 123 / `working` 5 / `terminated` 5 / `pending` 1）。也就是说靠列默认值插入的
+/// 行会是大写 `Completed`，历史数据还可能是首尾带空格——按字面量 `==` 比较会把这些行判成
+/// 「未知状态」，归档传导与幂等判定都会**静默**失效。
+///
+/// 归一方式与 `copy/db.rs::normalize_copy_row_status` 一致：`trim` + ASCII 大小写不敏感。
+/// 只做「更宽的命中」，不做前缀/包含匹配——`complete` / `archivedx` 这类值必须仍然不命中。
+///
+/// **只用于比较库里的值**：内部枚举（`MemberState` / `SyncMode` / `SyncVerdict` 等）的
+/// `as_str()` 输出与前端契约字面量不受影响，也不该改用这个函数。
+pub(in crate::modules::session) fn status_matches(status: &str, candidates: &[&str]) -> bool {
+    let status = status.trim();
+    candidates
+        .iter()
+        .any(|candidate| status.eq_ignore_ascii_case(candidate))
+}
+
 /// 操作日志的 kind 取值。
 const OPERATION_KIND_COPY: &str = "copy";
 const OPERATION_KIND_SYNC: &str = "sync";
+/// 主动迁移（issue #59）：改写会话行归属，保留原 session id。
+///
+/// 与 `copy` 的区别只在**是否保留源账号的那一份**：`copy` 写新 id 副本、源原地不动；
+/// `migrate` 改归属、源不再显示。恢复路径按 kind 分派（见 `recovery::recover_operation`）。
+const OPERATION_KIND_MIGRATE: &str = "migrate";
 
 /// 「只前进不回退」的活跃时间：取两个候选里的较大值，任一缺失时取另一个。
 ///

@@ -346,6 +346,30 @@ export const SETTINGS_SECTIONS: SettingsSectionSpec[] = [
     ],
   },
   {
+    // issue #58：旧版关联的一次性迁移入口。放在「数据与日志」组里、紧跟诊断与修复：
+    // 它同样是低频维护动作，而且**有损判断**（部分同步进度可能恢复不了）需要用户在
+    // 分类预览里先看清楚，不适合塞进「切号与同步」这类日常配置卡。
+    id: "settings-legacy-import",
+    title: "从旧版导入关联",
+    group: "data",
+    rows: ["检测旧版关联记录", "预览分类", "确认导入", "稍后再看"],
+    keywords: [
+      "旧版",
+      "迁移",
+      "导入",
+      "旧数据",
+      "升级",
+      "关联",
+      "同步进度",
+      "不可恢复",
+      "legacy",
+      "import",
+      "migration",
+      "baseline",
+    ],
+    availability: "not-demo",
+  },
+  {
     // 合并卡：自动更新与设置包都是「把这份配置搬来搬去」（一个是应用版本，一个是设置）。
     id: "settings-update-bundle",
     title: "更新与设置包",

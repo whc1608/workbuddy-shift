@@ -12,12 +12,64 @@
 //!   （半截对象、未知字段一律拒绝）；
 //! - 任一键非法 → 整体拒绝、零写入（不半写）；
 //! - 写入前把现有配置文件逐个复制到 `backups/settings-import-<毫秒>/`，写入失败时用备份回滚。
+//!
+//! # 为什么升到 version 2
+//!
+//! `checkin.keepalive_days` 的 **`0` 换了含义**：0.7.4 及更早是「不按有效期筛选 = 每轮全量
+//! 轮换」，0.7.5 起是「关闭后台主动保活」，出厂默认也从 0 改成 7 天。配置**值**没变、字段名
+//! 没变，只有语义变了——这种反转在设置包里是看不见的，只能靠包版本号区分：
+//!
+//! - 导出写 `version: 2`；
+//! - 导入接受 **1 和 2**（1 = 0.7.4 及更早，缺失 `version` 也按 1 处理）；
+//! - 导入 `version: 1` 的 `checkin` 段时，把旧语义的 `0` 改写成新默认 7 天
+//!   （判据与读配置路径共用 [`rewrite_legacy_keepalive_days`]，见
+//!   `configs::checkin::migrate_legacy_keepalive`），`version: 2` 的 `0` 原样保留。
+//!
+//! 注意「包形状版本」与「保活语义边界」是**两个**版本号：迁移判据只看后者
+//! （[`KEEPALIVE_BUNDLE_SEMANTICS_VERSION`]）。将来因为别的形状变化把
+//! [`SETTINGS_BUNDLE_VERSION`] 提到 3 时，`version: 2` 的包里 `0` 仍然是用户显式关闭，
+//! 不会被迁移——这正是「判据不能写成 `version < SETTINGS_BUNDLE_VERSION`」的原因。
+//!
+//! **降级代价**：`version: 2` 的包不能被 0.7.4 及更早版本导入（那边只认 `version = 1`，
+//! 会以「设置包版本不受支持」整包拒绝）。这是刻意的：让老版本静默把新语义的 `0`（关闭保活）
+//! 读成「每轮全量轮换」比直接拒绝更糟——拒绝不动任何文件，用户换成同版本导出即可。
 
 use super::*;
 use crate::modules::locks;
 
-/// 设置包版本：导入时严格比对，未来的形状变化靠提版本号 + 兼容分支处理。
-pub const SETTINGS_BUNDLE_VERSION: u64 = 1;
+/// 设置包版本：导出写这一版；导入接受 [`ACCEPTED_BUNDLE_VERSIONS`] 里的全部版本。
+///
+/// 2 与 1 的唯一差别是 `checkin.keepalive_days` 的 `0` 语义（见模块文档）。未来的形状变化
+/// 同样靠提版本号 + 兼容分支处理，所以「接受哪些版本」必须是一张显式的表，而不是
+/// 「等于当前版本」的严格比对——后者每升一次版本就会让上一版的包全部导入失败。
+pub const SETTINGS_BUNDLE_VERSION: u64 = 2;
+
+/// 本版本可以导入的设置包版本（含历史版本，升序）。
+///
+/// - `1`：0.7.4 及更早导出的包（`0` = 每轮全量轮换）；缺失 `version` 也按 1 处理；
+/// - `2`：当前版本（`0` = 关闭后台保活）。
+const ACCEPTED_BUNDLE_VERSIONS: [u64; 2] = [1, SETTINGS_BUNDLE_VERSION];
+
+/// 设置包里 `checkin.keepalive_days` 的**保活语义边界**：包版本 < 它的包，`0` 还表示
+/// 「每轮全量轮换」，导入时必须迁成新默认（见 [`bundle_uses_legacy_keepalive_semantics`]）。
+///
+/// 为什么单独一个常量，而不是复用现成的两个版本号：
+/// - **不复用 [`SETTINGS_BUNDLE_VERSION`]**：那是「包**形状**的版本」。今天它恰好也是 2，
+///   但将来因为别的原因（加字段 / 改形状）提到 3 时，`version: 2` 的包里 `0` 仍然是用户
+///   显式「关闭」——若判据写成 `version < SETTINGS_BUNDLE_VERSION`，那些包会被静默改写成
+///   7 天，正好是本轮修掉的静默反转的**镜像版**。两条时间线必须各自走。
+/// - **不复用 `KEEPALIVE_POLICY_VERSION`**：那是**本地配置文件**里的版本号
+///   （`keepalive_policy_version`），与包版本是两套独立编号，只是今天数值相同；
+///   互相引用会让「配置文件版本涨到 3」意外改变「哪些包算旧语义」。
+const KEEPALIVE_BUNDLE_SEMANTICS_VERSION: u64 = 2;
+
+/// 该设置包版本的 `checkin.keepalive_days` 是否属于**旧语义**（`0` = 每轮全量轮换）。
+///
+/// 纯函数 + 独立常量：判据不随 [`SETTINGS_BUNDLE_VERSION`] 漂移，因此单测可以直接断言
+/// 「v2 / v3 的 `0` 都保留、v1 才迁移」，而不是「只有等于当前形状版本才保留」。
+fn bundle_uses_legacy_keepalive_semantics(version: u64) -> bool {
+    version < KEEPALIVE_BUNDLE_SEMANTICS_VERSION
+}
 
 /// 允许打包的四份配置。
 ///
@@ -164,23 +216,59 @@ fn backup_name(key: &str) -> &'static str {
 /// 按字段白名单从 `source` 取已知字段，缺失的用默认值补（导出用）。
 ///
 /// 只取白名单里的键：即使磁盘上的配置被手工塞了额外字段，也不会被带进导出文件。
+///
+/// 输出对象**只由白名单键组成**（不是「在默认值对象上覆盖」，那会把不在白名单里的内部
+/// 字段一并导出）：`keepalive_policy_version` 这类内部字段一旦出现在导出文件里，
+/// 导入侧会按「未知字段」整体拒绝——而把它加进白名单又会要求它成为必填，老设置包
+/// 反而导入不了。因此内部字段在这里被结构性地排除。
 fn pick_config(key: &str, source: &Value) -> Value {
-    let mut out = default_for(key);
-    if let Some(map) = source.as_object() {
-        for (name, _) in field_spec(key) {
-            if let Some(value) = map.get(*name) {
-                out[*name] = value.clone();
-            }
-        }
+    let defaults = default_for(key);
+    let mut out = serde_json::Map::new();
+    for (name, _) in field_spec(key) {
+        let value = source
+            .get(*name)
+            .cloned()
+            .or_else(|| defaults.get(*name).cloned())
+            .unwrap_or(Value::Null);
+        out.insert((*name).to_string(), value);
     }
-    out
+    Value::Object(out)
+}
+
+/// 读取设置包版本；不受支持的版本在这里就拒绝（任何文件都不会被改动）。
+///
+/// 缺 `version` 按 1 处理：最早的导出形态与手工拼的包都可能没有它，而那时的语义
+/// 恰好等价于版本 1（`keepalive_days: 0` = 全量轮换）。
+fn bundle_version(root: &Value) -> Result<u64, String> {
+    let Some(version) = root.get("version") else {
+        return Ok(1);
+    };
+    match version.as_u64() {
+        Some(value) if ACCEPTED_BUNDLE_VERSIONS.contains(&value) => Ok(value),
+        _ => Err(format!(
+            "设置包版本不受支持（本版本只接受 version = {}–{}）",
+            ACCEPTED_BUNDLE_VERSIONS[0], SETTINGS_BUNDLE_VERSION
+        )),
+    }
 }
 
 /// 落盘前的归一化：与各 `save_*` 的字段规则保持一致（时间段零填充、排除名单去重）。
-fn normalized_for_write(key: &str, cfg: &Value) -> Value {
+///
+/// `bundle_version` 只对 `checkin` 有用：包属于**旧语义**（< 保活语义边界，见
+/// [`bundle_uses_legacy_keepalive_semantics`]）时 `keepalive_days == 0` 是「每轮全量轮换」，
+/// 必须在 [`merge_checkin_config`] 盖上 `keepalive_policy_version: 2` **之前**改写成新默认——
+/// 否则同一个 0 会被静默反转成「关闭后台保活」。
+///
+/// 注意判据用的是**保活语义边界**，不是包的形状版本：见 [`KEEPALIVE_BUNDLE_SEMANTICS_VERSION`]。
+fn normalized_for_write(key: &str, cfg: &Value, bundle_version: u64) -> Value {
     if key == "checkin" {
+        let mut value = cfg.clone();
+        rewrite_legacy_keepalive_days(
+            &mut value,
+            bundle_uses_legacy_keepalive_semantics(bundle_version),
+        );
         // 复用保存路径的归一化，避免「导出再导入」与「设置页保存」写出两种形状。
-        return merge_checkin_config(cfg);
+        return merge_checkin_config(&value);
     }
     pick_config(key, cfg)
 }
@@ -222,16 +310,7 @@ fn parse_bundle(bundle: &Value) -> Result<Vec<(&'static str, Value)>, String> {
     let Some(root) = bundle.as_object() else {
         return Err("设置包必须是 JSON 对象".to_string());
     };
-    if let Some(version) = root.get("version") {
-        match version.as_u64() {
-            Some(v) if v == SETTINGS_BUNDLE_VERSION => {}
-            _ => {
-                return Err(format!(
-                    "设置包版本不受支持（本版本只接受 version = {SETTINGS_BUNDLE_VERSION}）"
-                ))
-            }
-        }
-    }
+    let version = bundle_version(bundle)?;
     let Some(configs) = root.get("configs").and_then(Value::as_object) else {
         return Err("设置包缺少 configs 对象".to_string());
     };
@@ -252,7 +331,7 @@ fn parse_bundle(bundle: &Value) -> Result<Vec<(&'static str, Value)>, String> {
             continue;
         };
         validate_config(key, value)?;
-        entries.push((key, normalized_for_write(key, value)));
+        entries.push((key, normalized_for_write(key, value, version)));
     }
     Ok(entries)
 }
@@ -370,6 +449,22 @@ mod tests {
 
     fn read_bytes(path: &Path) -> Vec<u8> {
         std::fs::read(path).unwrap_or_default()
+    }
+
+    /// 一份**字段齐全**的 `checkin` 段（导入校验要求白名单字段全在、且没有多余字段）。
+    ///
+    /// `keepalive_days` 由调用方指定：这是版本 1 与版本 2 的唯一语义差异点。
+    fn checkin_payload(keepalive_days: i64) -> Value {
+        json!({
+            "enabled": true,
+            "excluded_account_ids": [],
+            "checkin_start": "08:30",
+            "checkin_end": "10:15",
+            "start_hour": 6,
+            "end_hour": 12,
+            "keepalive_days": keepalive_days,
+            "lazy_refresh_hours": 12,
+        })
     }
 
     /// 写入一组「非默认」配置，确保往返测试不会因为默认值相同而假通过。
@@ -569,13 +664,192 @@ mod tests {
     #[test]
     fn import_rejects_unsupported_version() {
         let paths = temp_paths("reject-version");
+        seed(&paths);
+        let before: Vec<Vec<u8>> = [
+            &paths.checkin_config,
+            &paths.travel_config,
+            &paths.rotate_config,
+            &paths.rate_limit_config,
+        ]
+        .iter()
+        .map(|path| read_bytes(path.as_path()))
+        .collect();
+
+        // 只接受 1–2：3 与 99 都必须整包拒绝（版本校验在备份与写入之前）。
+        for version in [3, 99] {
+            let error = import_settings_bundle_at(
+                &paths,
+                &json!({ "version": version, "configs": { "travel": { "enabled": true } } }),
+                1,
+            )
+            .expect_err("未知版本必须被拒绝");
+            assert!(error.contains("版本不受支持"), "{error}");
+            // 错误文案要说清接受哪几版（用户才知道该导什么包）。
+            assert!(error.contains("1–2"), "{error}");
+        }
+        // 非数字版本同样拒绝。
         let error = import_settings_bundle_at(
             &paths,
-            &json!({ "version": 99, "configs": { "travel": { "enabled": true } } }),
+            &json!({ "version": "2", "configs": { "travel": { "enabled": true } } }),
             1,
         )
-        .expect_err("未知版本必须被拒绝");
+        .expect_err("字符串版本必须被拒绝");
         assert!(error.contains("版本不受支持"), "{error}");
+
+        let after: Vec<Vec<u8>> = [
+            &paths.checkin_config,
+            &paths.travel_config,
+            &paths.rotate_config,
+            &paths.rate_limit_config,
+        ]
+        .iter()
+        .map(|path| read_bytes(path.as_path()))
+        .collect();
+        assert_eq!(before, after, "被拒绝的导入不得改动任何配置文件");
+    }
+
+    /// 版本 1 的包（0.7.4 及更早）：`keepalive_days == 0` 是旧语义「每轮全量轮换」。
+    ///
+    /// 导入必须把它落成新默认 7 天，并盖上 `keepalive_policy_version: 2`——
+    /// 否则同一个 0 会被静默反转成「关闭后台保活」。
+    #[test]
+    fn import_v1_bundle_migrates_legacy_zero_keepalive_days() {
+        let paths = temp_paths("import-v1-keepalive");
+        let bundle = json!({
+            "version": 1,
+            "configs": { "checkin": checkin_payload(0) },
+        });
+        import_settings_bundle_at(&paths, &bundle, 1_700_000_000_000).expect("版本 1 必须能导入");
+
+        let written: Value = serde_json::from_str(
+            &std::fs::read_to_string(&paths.checkin_config).expect("读签到配置"),
+        )
+        .expect("解析签到配置");
+        assert_eq!(
+            written.get("keepalive_days").and_then(Value::as_i64),
+            Some(KEEPALIVE_DEFAULT_DAYS),
+            "旧语义的 0 必须迁移成新默认 7 天：{written}"
+        );
+        assert_eq!(
+            written
+                .get(KEEPALIVE_POLICY_VERSION_FIELD)
+                .and_then(Value::as_i64),
+            Some(KEEPALIVE_POLICY_VERSION),
+            "落盘必须带新版本号：{written}"
+        );
+
+        // 缺 `version` 的包按 1 处理：同样的旧语义迁移。
+        let paths = temp_paths("import-no-version-keepalive");
+        import_settings_bundle_at(
+            &paths,
+            &json!({ "configs": { "checkin": checkin_payload(0) } }),
+            1,
+        )
+        .expect("缺版本号的包按 1 处理");
+        let written: Value = serde_json::from_str(
+            &std::fs::read_to_string(&paths.checkin_config).expect("读签到配置"),
+        )
+        .expect("解析签到配置");
+        assert_eq!(
+            written.get("keepalive_days").and_then(Value::as_i64),
+            Some(KEEPALIVE_DEFAULT_DAYS)
+        );
+    }
+
+    /// 「包形状版本」与「保活语义边界」是两条独立的时间线：判据不得随
+    /// [`SETTINGS_BUNDLE_VERSION`] 漂移。
+    ///
+    /// 这条用例**不引用** `SETTINGS_BUNDLE_VERSION` 作为期望值，所以在包版本涨到 3 之后
+    /// 依然会证明「v2 / v3 的 `0` 保留、只有 v1 迁移」——否则将来提版本号时，`version: 2`
+    /// 里用户显式关闭的 0 又会被静默改写成 7 天（本轮修掉的反转的镜像版）。
+    #[test]
+    fn keepalive_semantics_boundary_is_independent_of_bundle_shape_version() {
+        assert!(
+            bundle_uses_legacy_keepalive_semantics(1),
+            "v1（0.7.4 及更早）的 0 是「每轮全量轮换」，必须迁移"
+        );
+        assert!(
+            !bundle_uses_legacy_keepalive_semantics(2),
+            "v2 的 0 是用户显式关闭，不得迁移"
+        );
+        assert!(
+            !bundle_uses_legacy_keepalive_semantics(3),
+            "未来形状版本 3 的 0 仍是显式关闭：判据不能跟着形状版本走"
+        );
+        assert!(!bundle_uses_legacy_keepalive_semantics(
+            KEEPALIVE_BUNDLE_SEMANTICS_VERSION
+        ));
+        // 边界值本身是「新语义」，因此不存在「边界自身还要迁移」的歧义。
+        assert_eq!(KEEPALIVE_BUNDLE_SEMANTICS_VERSION, 2);
+
+        // 行为侧对照：即使形状版本一路涨，纯函数的结论也不会变。
+        for version in [2u64, 3, 4, 99] {
+            let mut value = json!({"keepalive_days": 0});
+            assert!(
+                !rewrite_legacy_keepalive_days(
+                    &mut value,
+                    bundle_uses_legacy_keepalive_semantics(version)
+                ),
+                "version={version} 的 0 不得被迁移"
+            );
+            assert_eq!(value["keepalive_days"], json!(0));
+        }
+    }
+
+    /// 版本 2 的包：`keepalive_days == 0` 是用户的显式「关闭后台保活」，一个字节都不许改。
+    #[test]
+    fn import_v2_bundle_keeps_explicit_zero_keepalive_days() {
+        let paths = temp_paths("import-v2-keepalive");
+        let bundle = json!({
+            "version": 2,
+            "configs": { "checkin": checkin_payload(0) },
+        });
+        import_settings_bundle_at(&paths, &bundle, 1_700_000_000_000).expect("版本 2 必须能导入");
+
+        let written: Value = serde_json::from_str(
+            &std::fs::read_to_string(&paths.checkin_config).expect("读签到配置"),
+        )
+        .expect("解析签到配置");
+        assert_eq!(
+            written.get("keepalive_days").and_then(Value::as_i64),
+            Some(0),
+            "版本 2 的 0 是显式关闭，不得迁移：{written}"
+        );
+        assert_eq!(
+            written
+                .get(KEEPALIVE_POLICY_VERSION_FIELD)
+                .and_then(Value::as_i64),
+            Some(KEEPALIVE_POLICY_VERSION)
+        );
+    }
+
+    /// 版本 2 的包**原样往返**：导出（0 = 关闭）→ 导入后仍是 0。
+    #[test]
+    fn export_then_import_keeps_explicit_off_round_trip() {
+        let source = temp_paths("roundtrip-v2-source");
+        std::fs::write(
+            &source.checkin_config,
+            serde_json::to_string(&merge_checkin_config(&json!({
+                "enabled": true,
+                "keepalive_days": 0,
+            })))
+            .expect("序列化签到配置"),
+        )
+        .expect("写入签到配置");
+        let bundle = export_settings_bundle_at(&source, 1);
+        assert_eq!(bundle["version"], json!(SETTINGS_BUNDLE_VERSION));
+
+        let target = temp_paths("roundtrip-v2-target");
+        import_settings_bundle_at(&target, &bundle, 2).expect("自己导出的包必须能导回");
+        let written: Value = serde_json::from_str(
+            &std::fs::read_to_string(&target.checkin_config).expect("读签到配置"),
+        )
+        .expect("解析签到配置");
+        assert_eq!(
+            written.get("keepalive_days").and_then(Value::as_i64),
+            Some(0),
+            "往返一轮不得把「关闭」改成「7 天」：{written}"
+        );
     }
 
     #[test]
@@ -593,5 +867,21 @@ mod tests {
         assert_eq!(rotate.get("check_interval_minutes"), Some(&json!(9)));
         // 缺失字段用默认值补齐，保证导出结果可以原样导回。
         assert_eq!(rotate.get("cooldown_minutes"), Some(&json!(120)));
+
+        // 内部字段（保活政策版本 / 分片天数）不得进导出文件：它们不在白名单里，
+        // 一旦被带出去，导入侧会按「未知字段」把整份设置包拒掉。
+        std::fs::write(
+            &paths.checkin_config,
+            "{\"enabled\": true, \"keepalive_days\": 0, \"keepalive_policy_version\": 2, \"keepalive_shard_days\": 7}",
+        )
+        .expect("写入签到配置");
+        let checkin_bundle = export_settings_bundle_at(&paths, 2);
+        let checkin = checkin_bundle["configs"]["checkin"]
+            .as_object()
+            .expect("签到配置");
+        assert_eq!(checkin.get("keepalive_policy_version"), None);
+        assert_eq!(checkin.get("keepalive_shard_days"), None);
+        // 白名单里的保活阈值照常导出（0 = 用户显式关闭）。
+        assert_eq!(checkin.get("keepalive_days"), Some(&json!(0)));
     }
 }

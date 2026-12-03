@@ -15,6 +15,11 @@ export interface AccountCardProps {
   onDelete: (a: AccountMeta) => void;
   onCheckin?: (a: AccountMeta) => void;
   onRefresh?: (a: AccountMeta) => void;
+  /**
+   * 打开「重新登录」（R13 T1.4）：与「添加账号」同一个 OAuth 弹窗，成功后凭据写回**这个**
+   * 账号（不新增记录）。缺省时不渲染菜单项——老调用方（截图测试等）行为不变。
+   */
+  onRelogin?: (a: AccountMeta) => void;
   /** 打开「账号信息」弹框（查看信息、编辑备注、选择显示字段）。 */
   onShowInfo?: (a: AccountMeta) => void;
   /**

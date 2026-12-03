@@ -60,6 +60,28 @@ fn variant_request_defaults_to_cn() {
     assert_eq!(WbVariant::parse(ai.variant.as_deref()), WbVariant::Ai);
 }
 
+/// `oauth/start` 的请求体是**加法式**扩展（R13 T1.4）：老调用方（不带 `reloginAccountId`）
+/// 解析结果与改造前一致——`reloginAccountId` 缺省为 `None`，等于「首次添加账号」。
+///
+/// 这条断言同时守住「WebUI 与桌面端接受同一个请求体」：DTO 字段名必须与 Tauri 参数
+/// 逐字一致（`check-api-contract.mjs` 静态校验），这里守的是**解析行为**。
+#[test]
+fn oauth_start_request_keeps_old_body_compatible() {
+    let empty: super::OAuthStartRequest = serde_json::from_value(json!({})).expect("空请求体");
+    assert_eq!(WbVariant::parse(empty.variant.as_deref()), WbVariant::Cn);
+    assert_eq!(empty.relogin_account_id, None, "缺省必须等于「添加账号」");
+
+    let legacy: super::OAuthStartRequest =
+        serde_json::from_value(json!({"variant": "ai"})).expect("既有请求体");
+    assert_eq!(WbVariant::parse(legacy.variant.as_deref()), WbVariant::Ai);
+    assert_eq!(legacy.relogin_account_id, None);
+
+    let relogin: super::OAuthStartRequest =
+        serde_json::from_value(json!({"variant": "cn", "reloginAccountId": "account-1"}))
+            .expect("原位重登请求体");
+    assert_eq!(relogin.relogin_account_id.as_deref(), Some("account-1"));
+}
+
 #[test]
 fn web_checkin_status_keeps_account_identity() {
     let item = checkin_status_item(

@@ -122,6 +122,38 @@ cargo +1.95 check -p wb-shift-core -p wb-shift-server -p companion-core -p compa
   该检查只在 CI 的 macOS runner 上执行；本机可用 `cargo check -p workbuddy-shift-desktop`
   做编译级验证。
 
+### 手动 `#[ignore]` 用例台账
+
+`cargo test -p wb-shift-core` 的 lib 目标当前约 **2030 条**（2026-12-03 一次实测 2030 通过 / 5 ignored；这个数字每轮都在涨，以实测为准）。这 5 条是刻意保留的
+`#[ignore]`：共同点是**要一份本机私有的大样本，或要跑半分钟以上**，放进常规回归会让秒级反馈
+失效。保留它们的前提是下面两条纪律，防的都是同一种问题——**假绿**（用例报「通过」，而证据
+一条都没产出）：
+
+1. **不许静默 `return` / 静默 skip**。缺输入就**硬失败**，panic 文案里说清需要什么、怎么给、
+   为什么宁可失败。静默跳过会让 `cargo test -- --ignored` 把一条什么都没做的用例报成「通过」。
+2. **四条失败路径都必须变红**：变量缺失、指向不存在的路径、指向目录、指向**存在且可读但不是
+   jsonl** 的普通文本。最后一条最容易漏——普通文本会被正常读入，只是解析出 0 条记录。
+
+| 用例 | 保留 | 原因 | 手动命令 | 预期耗时 | 需要什么输入 |
+| --- | --- | --- | --- | --- | --- |
+| `codebuddy_ide_session::tests::r10_sample_meta_rewrite_diff_rate` | 是 | 差异率（before ≈ 97.5% / after ≤ 1%）只能在真实正文上量；合成样本没有 `_meta` 残留，量不出差别 | `WB_SAMPLE_PATH=<样本> cargo test -p wb-shift-core --lib -- r10_sample_meta_rewrite_diff_rate -- --ignored --nocapture` | 秒级（**未本机实测**，需真实样本；随样本行数线性增长） | `WB_SAMPLE_PATH` → 真实会话 `.jsonl`（本组证据用的是 41 MB / 17,393 行） |
+| `session_groups::tests::r10_real_sample_acceptance` | 是 | 验收 1/2：真实样本「复制 → 续聊 3 条」的 before/after 口径对照，靠真实正文里的字段形态 | `R10_SAMPLE=<样本> cargo test -p wb-shift-core --lib r10_ -- --ignored --nocapture --test-threads=1` | 秒级（**未本机实测**） | 同上的真实会话 `.jsonl`，文件名须是会话 id |
+| `session_groups::tests::r10_list_perf_evidence` | 是 | 验收 9：1170 成员组的冷/热启动耗时；成员数少到几十个时改造前的退化点根本不会出现 | 同上（可选 `R10_LINES`，默认 60；`R10_MEMBERS`，默认 1170） | 秒级（**未本机实测**） | 真实 `.jsonl`，且**非空行数 ≥ `R10_LINES`** |
+| `session_groups::tests::r10_cost_breakdown` | 是 | 验收 9 的超线归因：拆出「解析 / 摘要 / 遮蔽扫描 / 二次摘要」各占多少，必须真实正文 | 同上 | 秒级（**未本机实测**） | 真实 `.jsonl` |
+| `storage::tests::bench::storage_bench_before_after` | 是 | 要造 20,301 个文件的合成树、每个口径跑 3 次取最小值；**另有显式开关** `WB_SHIFT_STORAGE_BENCH=1` | `WB_SHIFT_STORAGE_BENCH=1 cargo test -p wb-shift-core storage_bench_before_after -- --ignored --nocapture --test-threads=1` | **本机实测约 38s** | 无外部输入（`temp_dir()` 下自建合成树）；但必须给开关，否则直接失败 |
+
+前四条用同一份真实样本，一次跑完整组：
+
+```bash
+export R10_SAMPLE=C:/path/to/<sessionId>.jsonl      # PowerShell: $env:R10_SAMPLE = "..."
+export WB_SAMPLE_PATH="$R10_SAMPLE"
+cargo test -p wb-shift-core --lib r10_ -- --ignored --nocapture --test-threads=1
+cargo test -p wb-shift-core --lib -- r10_sample_meta_rewrite_diff_rate -- --ignored --nocapture
+```
+
+反向自查（确认它们不是假绿）：清掉环境变量再跑 `cargo test -p wb-shift-core --lib --
+--ignored`，应当是 **0 passed / 5 failed**，而不是「5 passed」。
+
 ## 发布新版本
 
 **版本单一来源**是根 [`Cargo.toml`](../Cargo.toml) 的 `[workspace.package] version`。

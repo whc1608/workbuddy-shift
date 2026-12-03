@@ -261,6 +261,7 @@ function SessionsPageContent({ clients }: { clients: SessionClientEntry[] }) {
     client,
     actions.syncAllTarget?.groupCount ?? syncAllCandidates.groupCount,
     actions.syncAllTarget?.memberCount ?? syncAllCandidates.memberCount,
+    actions.syncAllTarget?.unverifiableGroupCount ?? syncAllCandidates.unverifiableGroupCount,
   );
   const statusOptions = [    ["all", "全部"], ["behind", "待同步"], ["diverge", "有分歧"], ["latest", "内容一致"],
     ["missing", "内容缺失"], ["unknown", "无法确认"],
@@ -293,6 +294,9 @@ function SessionsPageContent({ clients }: { clients: SessionClientEntry[] }) {
               <Button variant="outline" size="sm" className="shrink-0" aria-busy={refreshBusy} onClick={() => void (detailOpen && selectedGroupId ? detail.reloadSelectedGroup() : list.reloadGroups())} disabled={refreshBusy}><RefreshCw className={refreshBusy ? "animate-spin" : undefined} />{refreshBusy ? "刷新中…" : "刷新"}</Button>
               {list.groups.length > 0 && <Button variant={selecting ? "secondary" : "outline"} size="sm" className="shrink-0" aria-pressed={selecting} onClick={() => { setSelecting((previous) => !previous); setSelectedIds([]); }}><ListChecks />{selecting ? "退出批量" : "批量选择"}</Button>}
               {syncAllCandidates.groupCount > 0 && <Button variant="outline" size="sm" className="shrink-0" onClick={() => actions.requestSyncAll(list.groups)} disabled={actions.actionBusy || list.loading}><RefreshCw className={actions.actionBusy ? "animate-spin" : undefined} />同步 {syncAllCandidates.groupCount} 个待同步组</Button>}
+              {/* 无法判定先后的组不进批量（判据不放宽），但也不能让它们从视野里消失：
+                  计数 + 一句可行动的说明，用户自己决定去开哪个组。 */}
+              {syncAllCandidates.unverifiableGroupCount > 0 && <span className="shrink-0 self-center text-xs text-muted-foreground" title="这些组里有副本缺少可验证的配对基线（或正文读不出），工具无法判定先后；打开该组即可人工确认并选择来源">{syncAllCandidates.unverifiableGroupCount} 个组无法判定先后，请打开组确认</span>}
               {showPruneEntry({ client, groupCount: list.groups.length, deadGroupCount: list.deadGroupCount }) && <span className="shrink-0" title={list.pruneBlocked ?? undefined}><Button variant="outline" size="sm" onClick={() => void actions.requestPrune()} disabled={!canPruneGroups({ client, groupCount: list.groups.length, deadGroupCount: list.deadGroupCount, busy: actions.actionBusy || list.loading, blockedReason: list.pruneBlocked })}><Eraser />清理失效关联组</Button></span>}
               <AddLinkedSessionDialog client={client} variantScope={scope} disabled={list.loading} prefill={rebuildPrefill} onPrefillConsumed={() => setRebuildPrefill(null)} onDone={() => void (selectedGroupId ? detail.reloadSelectedGroup() : reloadAfterAction())} requestRestartConfirm={(actionLabel, run) => actions.setRestartPrompt({ actionLabel, run })} />
             </div>

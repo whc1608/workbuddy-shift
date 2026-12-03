@@ -1,0 +1,2 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.38s
+     Running unittests src\lib.rs (D:/wb-shift-r13/target-p5\debug\deps\wb_shift_core-6c810c8cb7b0b4e7.exe)

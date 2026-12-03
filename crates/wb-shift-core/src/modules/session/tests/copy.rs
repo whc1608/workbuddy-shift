@@ -1119,18 +1119,18 @@ fn insert_session_copy_duplicates_row_with_target_uid() {
     .unwrap();
     drop(conn);
 
-    let outcome = insert_session_copy(
-        &env.paths(),
-        &env.paths(),
-        "new-uuid-1",
-        "src-1",
-        "uid-a",
-        "uid-b",
-        false,
-        false,
-        true,
-        None,
-    )
+    let outcome = insert_session_copy(CopyRowInput {
+        source_paths: &env.paths(),
+        target_paths: &env.paths(),
+        target_session_id: "new-uuid-1",
+        source_session_id: "src-1",
+        source_uid: "uid-a",
+        target_uid: "uid-b",
+        ignore_aux: false,
+        copy_usage: false,
+        copy_interruptions: true,
+        body_latest_at: None,
+    })
     .unwrap();
     assert_eq!(
         outcome,
@@ -1160,18 +1160,18 @@ fn insert_session_copy_duplicates_row_with_target_uid() {
 fn insert_session_copy_reports_missing_source_and_db() {
     let env = ready_env("insert-missing");
     assert_eq!(
-        insert_session_copy(
-            &env.paths(),
-            &env.paths(),
-            "new-1",
-            "missing",
-            "uid-a",
-            "uid-b",
-            false,
-            false,
-            true,
-            None,
-        )
+        insert_session_copy(CopyRowInput {
+            source_paths: &env.paths(),
+            target_paths: &env.paths(),
+            target_session_id: "new-1",
+            source_session_id: "missing",
+            source_uid: "uid-a",
+            target_uid: "uid-b",
+            ignore_aux: false,
+            copy_usage: false,
+            copy_interruptions: true,
+            body_latest_at: None,
+        })
         .unwrap(),
         DbCopyOutcome::SourceRowMissing,
         "源行缺失必须显式上报，不能当成功（旧实现的假成功）"
@@ -1179,18 +1179,18 @@ fn insert_session_copy_reports_missing_source_and_db() {
 
     std::fs::remove_file(env.paths.workbuddy_db()).unwrap();
     assert_eq!(
-        insert_session_copy(
-            &env.paths(),
-            &env.paths(),
-            "new-1",
-            "sess-1",
-            "uid-a",
-            "uid-b",
-            false,
-            false,
-            true,
-            None,
-        )
+        insert_session_copy(CopyRowInput {
+            source_paths: &env.paths(),
+            target_paths: &env.paths(),
+            target_session_id: "new-1",
+            source_session_id: "sess-1",
+            source_uid: "uid-a",
+            target_uid: "uid-b",
+            ignore_aux: false,
+            copy_usage: false,
+            copy_interruptions: true,
+            body_latest_at: None,
+        })
         .unwrap(),
         DbCopyOutcome::NoDb
     );
@@ -1446,18 +1446,18 @@ fn insert_session_copy_normalizes_running_row_status() {
         ("src-archived", "new-archived"),
     ] {
         assert_eq!(
-            insert_session_copy(
-                &env.paths(),
-                &env.paths(),
-                new_id,
-                source_id,
-                "uid-a",
-                "uid-b",
-                false,
-                false,
-                true,
-                None,
-            )
+            insert_session_copy(CopyRowInput {
+                source_paths: &env.paths(),
+                target_paths: &env.paths(),
+                target_session_id: new_id,
+                source_session_id: source_id,
+                source_uid: "uid-a",
+                target_uid: "uid-b",
+                ignore_aux: false,
+                copy_usage: false,
+                copy_interruptions: true,
+                body_latest_at: None,
+            })
             .unwrap(),
             // R6-08 起默认不搬历史消耗，因此每次复制都会带这条诊断（只影响「共消耗」展示）。
             DbCopyOutcome::Inserted {
@@ -1540,18 +1540,18 @@ fn copy_preserves_archived_row_status_without_archive_action() {
 fn insert_session_copy_without_status_column_still_works() {
     let env = ready_env("insert-no-status");
     assert_eq!(
-        insert_session_copy(
-            &env.paths(),
-            &env.paths(),
-            "new-no-status",
-            "sess-1",
-            "uid-a",
-            "uid-b",
-            false,
-            false,
-            true,
-            None,
-        )
+        insert_session_copy(CopyRowInput {
+            source_paths: &env.paths(),
+            target_paths: &env.paths(),
+            target_session_id: "new-no-status",
+            source_session_id: "sess-1",
+            source_uid: "uid-a",
+            target_uid: "uid-b",
+            ignore_aux: false,
+            copy_usage: false,
+            copy_interruptions: true,
+            body_latest_at: None,
+        })
         .unwrap(),
         // R6-08 起默认不搬历史消耗，因此带这条诊断（与「目标库不支持账本」是两回事）。
         DbCopyOutcome::Inserted {
@@ -1675,18 +1675,18 @@ fn copy_remaps_space_id_to_target_account_space() {
     .unwrap();
     drop(conn);
 
-    let outcome = insert_session_copy(
-        &env.paths(),
-        &env.paths(),
-        "new-1",
-        "src-1",
-        "uid-a",
-        "uid-b",
-        false,
-        false,
-        true,
-        None,
-    )
+    let outcome = insert_session_copy(CopyRowInput {
+        source_paths: &env.paths(),
+        target_paths: &env.paths(),
+        target_session_id: "new-1",
+        source_session_id: "src-1",
+        source_uid: "uid-a",
+        target_uid: "uid-b",
+        ignore_aux: false,
+        copy_usage: false,
+        copy_interruptions: true,
+        body_latest_at: None,
+    })
     .unwrap();
     assert_eq!(
         outcome,
@@ -1735,18 +1735,18 @@ fn copy_creates_space_for_target_when_missing() {
     .unwrap();
     drop(conn);
 
-    let outcome = insert_session_copy(
-        &env.paths(),
-        &env.paths(),
-        "new-1",
-        "src-1",
-        "uid-a",
-        "uid-b",
-        false,
-        false,
-        true,
-        None,
-    )
+    let outcome = insert_session_copy(CopyRowInput {
+        source_paths: &env.paths(),
+        target_paths: &env.paths(),
+        target_session_id: "new-1",
+        source_session_id: "src-1",
+        source_uid: "uid-a",
+        target_uid: "uid-b",
+        ignore_aux: false,
+        copy_usage: false,
+        copy_interruptions: true,
+        body_latest_at: None,
+    })
     .unwrap();
     assert_eq!(
         outcome,
@@ -1840,18 +1840,18 @@ fn copy_passes_source_space_pinned_to_new_space() {
     .unwrap();
     drop(conn);
 
-    insert_session_copy(
-        &env.paths(),
-        &env.paths(),
-        "new-1",
-        "src-1",
-        "uid-a",
-        "uid-b",
-        false,
-        false,
-        true,
-        None,
-    )
+    insert_session_copy(CopyRowInput {
+        source_paths: &env.paths(),
+        target_paths: &env.paths(),
+        target_session_id: "new-1",
+        source_session_id: "src-1",
+        source_uid: "uid-a",
+        target_uid: "uid-b",
+        ignore_aux: false,
+        copy_usage: false,
+        copy_interruptions: true,
+        body_latest_at: None,
+    })
     .unwrap();
 
     let (space_id, _) = space_of(&env, "new-1");
@@ -1930,18 +1930,18 @@ fn copy_keeps_null_space_id_without_creating_space() {
     .unwrap();
     drop(conn);
 
-    let outcome = insert_session_copy(
-        &env.paths(),
-        &env.paths(),
-        "new-1",
-        "src-1",
-        "uid-a",
-        "uid-b",
-        false,
-        false,
-        true,
-        None,
-    )
+    let outcome = insert_session_copy(CopyRowInput {
+        source_paths: &env.paths(),
+        target_paths: &env.paths(),
+        target_session_id: "new-1",
+        source_session_id: "src-1",
+        source_uid: "uid-a",
+        target_uid: "uid-b",
+        ignore_aux: false,
+        copy_usage: false,
+        copy_interruptions: true,
+        body_latest_at: None,
+    })
     .unwrap();
     assert_eq!(
         outcome,
@@ -1984,18 +1984,18 @@ fn copy_rejection_leaves_no_orphan_space() {
     .unwrap();
     drop(conn);
 
-    let error = insert_session_copy(
-        &env.paths(),
-        &env.paths(),
-        "new-1",
-        "src-1",
-        "uid-a",
-        "uid-b",
-        false,
-        false,
-        true,
-        None,
-    )
+    let error = insert_session_copy(CopyRowInput {
+        source_paths: &env.paths(),
+        target_paths: &env.paths(),
+        target_session_id: "new-1",
+        source_session_id: "src-1",
+        source_uid: "uid-a",
+        target_uid: "uid-b",
+        ignore_aux: false,
+        copy_usage: false,
+        copy_interruptions: true,
+        body_latest_at: None,
+    })
     .unwrap_err();
     assert!(error.contains("Claw"), "{error}");
 
@@ -2038,18 +2038,18 @@ fn copy_insert_failure_rolls_back_new_space() {
     .unwrap();
     drop(conn);
 
-    let error = insert_session_copy(
-        &env.paths(),
-        &env.paths(),
-        "new-1",
-        "src-1",
-        "uid-a",
-        "uid-b",
-        false,
-        false,
-        true,
-        None,
-    )
+    let error = insert_session_copy(CopyRowInput {
+        source_paths: &env.paths(),
+        target_paths: &env.paths(),
+        target_session_id: "new-1",
+        source_session_id: "src-1",
+        source_uid: "uid-a",
+        target_uid: "uid-b",
+        ignore_aux: false,
+        copy_usage: false,
+        copy_interruptions: true,
+        body_latest_at: None,
+    })
     .unwrap_err();
     assert!(error.contains("会话记录保存失败"), "{error}");
 
@@ -2086,18 +2086,18 @@ fn copy_new_space_inherits_create_folder_path() {
     )
     .unwrap();
     drop(conn);
-    insert_session_copy(
-        &env.paths(),
-        &env.paths(),
-        "new-1",
-        "src-1",
-        "uid-a",
-        "uid-b",
-        false,
-        false,
-        true,
-        None,
-    )
+    insert_session_copy(CopyRowInput {
+        source_paths: &env.paths(),
+        target_paths: &env.paths(),
+        target_session_id: "new-1",
+        source_session_id: "src-1",
+        source_uid: "uid-a",
+        target_uid: "uid-b",
+        ignore_aux: false,
+        copy_usage: false,
+        copy_interruptions: true,
+        body_latest_at: None,
+    })
     .unwrap();
     let (space_id, _) = space_of(&env, "new-1");
     let space_id = space_id.unwrap();
@@ -2131,18 +2131,18 @@ fn copy_new_space_inherits_create_folder_path() {
     )
     .unwrap();
     drop(conn);
-    insert_session_copy(
-        &env2.paths(),
-        &env2.paths(),
-        "new-1",
-        "src-1",
-        "uid-a",
-        "uid-b",
-        false,
-        false,
-        true,
-        None,
-    )
+    insert_session_copy(CopyRowInput {
+        source_paths: &env2.paths(),
+        target_paths: &env2.paths(),
+        target_session_id: "new-1",
+        source_session_id: "src-1",
+        source_uid: "uid-a",
+        target_uid: "uid-b",
+        ignore_aux: false,
+        copy_usage: false,
+        copy_interruptions: true,
+        body_latest_at: None,
+    })
     .unwrap();
     let (space_id, _) = space_of(&env2, "new-1");
     let space_id = space_id.unwrap();
@@ -2424,18 +2424,18 @@ fn zero_usage_row_never_overwrites_client_written_values() {
     .unwrap();
     drop(conn);
 
-    insert_session_copy(
-        &env.paths(),
-        &env.paths(),
-        "new-zero",
-        "sess-1",
-        "uid-a",
-        "uid-b",
-        false,
-        false,
-        true,
-        None,
-    )
+    insert_session_copy(CopyRowInput {
+        source_paths: &env.paths(),
+        target_paths: &env.paths(),
+        target_session_id: "new-zero",
+        source_session_id: "sess-1",
+        source_uid: "uid-a",
+        target_uid: "uid-b",
+        ignore_aux: false,
+        copy_usage: false,
+        copy_interruptions: true,
+        body_latest_at: None,
+    })
     .unwrap();
 
     let (used, size, credit) = ledger_usage(&db, "new-zero").expect("行仍在");
@@ -2625,18 +2625,18 @@ fn copy_reports_aux_note_when_target_lacks_ledger_tables() {
     create_ledger_tables(&source_db);
     write_ledger(&source_db, "sess-1", 10, 20, r#"{"r1":1.5}"#, &[]);
 
-    let outcome = insert_session_copy(
-        &source.paths(),
-        &target.paths(),
-        "new-legacy",
-        "sess-1",
-        "uid-a",
-        "uid-b",
-        false,
-        false,
-        true,
-        None,
-    )
+    let outcome = insert_session_copy(CopyRowInput {
+        source_paths: &source.paths(),
+        target_paths: &target.paths(),
+        target_session_id: "new-legacy",
+        source_session_id: "sess-1",
+        source_uid: "uid-a",
+        target_uid: "uid-b",
+        ignore_aux: false,
+        copy_usage: false,
+        copy_interruptions: true,
+        body_latest_at: None,
+    })
     .unwrap();
     assert!(
         matches!(
@@ -2667,19 +2667,19 @@ fn aux_write_failure_rolls_back_the_session_row() {
     .unwrap();
     drop(conn);
 
-    let error = insert_session_copy(
-        &env.paths(),
-        &env.paths(),
-        "new-boom",
-        "sess-1",
-        "uid-a",
-        "uid-b",
-        false,
+    let error = insert_session_copy(CopyRowInput {
+        source_paths: &env.paths(),
+        target_paths: &env.paths(),
+        target_session_id: "new-boom",
+        source_session_id: "sess-1",
+        source_uid: "uid-a",
+        target_uid: "uid-b",
+        ignore_aux: false,
         // 只有「连账本一起复制」时才会真的写来源数值，本用例要复现写入报错。
-        true,
-        true,
-        None,
-    )
+        copy_usage: true,
+        copy_interruptions: true,
+        body_latest_at: None,
+    })
     .unwrap_err();
     assert!(
         is_aux_write_failure(&error),
@@ -2751,38 +2751,38 @@ fn aux_replay_is_idempotent() {
         &[("req-1", None, None), ("req-2", Some("aborted"), None)],
     );
 
-    insert_session_copy(
-        &env.paths(),
-        &env.paths(),
-        "new-replay",
-        "sess-1",
-        "uid-a",
-        "uid-b",
-        false,
+    insert_session_copy(CopyRowInput {
+        source_paths: &env.paths(),
+        target_paths: &env.paths(),
+        target_session_id: "new-replay",
+        source_session_id: "sess-1",
+        source_uid: "uid-a",
+        target_uid: "uid-b",
+        ignore_aux: false,
         // 重放幂等只在「搬账本」时才有意义（默认口径根本不写来源数值）。
-        true,
-        true,
-        None,
-    )
+        copy_usage: true,
+        copy_interruptions: true,
+        body_latest_at: None,
+    })
     .unwrap();
     // 模拟恢复重放：会话行先被清掉，再按同一目标 id 补写一次。
     let conn = Connection::open(&db).unwrap();
     conn.execute("DELETE FROM sessions WHERE id = 'new-replay'", [])
         .unwrap();
     drop(conn);
-    insert_session_copy(
-        &env.paths(),
-        &env.paths(),
-        "new-replay",
-        "sess-1",
-        "uid-a",
-        "uid-b",
-        false,
+    insert_session_copy(CopyRowInput {
+        source_paths: &env.paths(),
+        target_paths: &env.paths(),
+        target_session_id: "new-replay",
+        source_session_id: "sess-1",
+        source_uid: "uid-a",
+        target_uid: "uid-b",
+        ignore_aux: false,
         // 重放幂等只在「搬账本」时才有意义（默认口径根本不写来源数值）。
-        true,
-        true,
-        None,
-    )
+        copy_usage: true,
+        copy_interruptions: true,
+        body_latest_at: None,
+    })
     .unwrap();
 
     assert_eq!(
@@ -3651,18 +3651,18 @@ fn copy_into_legacy_db_without_activity_column_still_works() {
     );
     drop(target_conn);
 
-    let outcome = insert_session_copy(
-        &source.paths(),
-        &target.paths(),
-        "new-legacy-activity",
-        "sess-1",
-        "uid-a",
-        "uid-b",
-        false,
-        false,
-        true,
-        None,
-    )
+    let outcome = insert_session_copy(CopyRowInput {
+        source_paths: &source.paths(),
+        target_paths: &target.paths(),
+        target_session_id: "new-legacy-activity",
+        source_session_id: "sess-1",
+        source_uid: "uid-a",
+        target_uid: "uid-b",
+        ignore_aux: false,
+        copy_usage: false,
+        copy_interruptions: true,
+        body_latest_at: None,
+    })
     .unwrap();
     assert!(
         matches!(outcome, DbCopyOutcome::Inserted { .. }),

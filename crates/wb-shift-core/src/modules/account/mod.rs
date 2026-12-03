@@ -100,11 +100,13 @@ pub fn inherit_local_fields(existing: &Value, incoming: &mut Value) {
 // 手动添加账号（token 方式）已随 UI 入口「手动添加」一并下线；
 // `identity_email` 中的 "手动添加" 占位过滤保留，用于兼容历史手动添加的旧账号。
 
+mod credential_presence;
 mod display;
 mod identity;
 mod source;
 mod store;
 
+pub use credential_presence::has_any_credential;
 pub use display::{
     account_display_name, account_meta, build_auth_headers, display_value, envelope_token_error,
     get_str, mark_meta, touch_last_used, touch_last_used_in, update_account_display,
@@ -120,8 +122,12 @@ pub use source::{
 };
 pub use store::{
     accounts_file_in, delete_account, find_account, import_local, load_accounts, load_accounts_at,
-    save_accounts, upsert_account,
+    save_accounts, save_accounts_at, upsert_account,
 };
+
+/// 单测用的落盘失败注入点（只在 `cfg(test)` 下存在，见 [`store::fail_injection`]）。
+#[cfg(test)]
+pub(crate) use store::fail_injection;
 
 #[cfg(test)]
 mod tests {
@@ -132,4 +138,5 @@ mod tests {
     use super::store::*;
     include!("tests/store.rs");
     include!("tests/display.rs");
+    include!("tests/credential_presence.rs");
 }

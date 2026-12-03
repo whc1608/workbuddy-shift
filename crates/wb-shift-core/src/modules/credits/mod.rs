@@ -46,6 +46,14 @@ pub async fn get_credit_expiry_for(account: &Value, mode: at_rest::AccessMode) -
     };
     let account = resolved.as_ref().unwrap_or(account);
 
+    // 凭据缺失（`credentialKind` = `missing`：账号库里连 access token 都没有）：
+    // **不发请求**，直接给可行动文案。必须放在企业版分流之前 —— 否则企业账号会先走
+    // `resolve_enterprise_id` 补拉企业 ID，失败后被报成「缺少企业 ID」，同样指错方向。
+    // 形状沿用既有的 `credit_error_result`（与上面信封短路那条逐字段相同）。
+    if let Some(result) = missing_credential_result(account) {
+        return result;
+    }
+
     let now = now_ms();
 
     // 企业版分流（issue #167）：企业配额不在个人版资源接口里。必须放在 cn/ai
@@ -95,9 +103,11 @@ pub async fn get_credit_expiry_for(account: &Value, mode: at_rest::AccessMode) -
     legacy_credit_result(account, &response, now)
 }
 
+use credentials::*;
 use http::*;
 use resources::*;
 
+mod credentials;
 pub(crate) mod http;
 mod resources;
 
@@ -115,4 +125,5 @@ mod tests {
     include!("tests/resources.rs");
     include!("tests/http.rs");
     include!("tests/failure.rs");
+    include!("tests/missing_credentials.rs");
 }

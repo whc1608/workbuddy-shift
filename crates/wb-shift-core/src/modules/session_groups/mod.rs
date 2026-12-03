@@ -114,6 +114,7 @@ use view::*;
 
 mod graph;
 mod jetbrains_guard;
+mod legacy_import;
 mod liveness;
 mod maintenance;
 mod members;
@@ -122,6 +123,10 @@ mod sync_all;
 mod view;
 
 pub use graph::{sync_safe_batch, sync_unify_batch, GroupUnifyTarget};
+/// 旧版关联导入（issue #58）：一次性迁移入口，只导 WorkBuddy 命名空间。
+pub use legacy_import::{
+    legacy_import_apply, legacy_import_dismiss, legacy_import_preview, legacy_import_status,
+};
 pub use maintenance::{prune_dead_groups, repair_session_links, RepairReport};
 pub use members::{
     add_member, copy_linked_sessions, delete_group, delete_groups, list_account_sessions,
@@ -174,6 +179,10 @@ mod tests {
     include!("tests/plugin_liveness.rs");
     include!("tests/members.rs");
     include!("tests/graph.rs");
+    include!("tests/sync_report_kind.rs");
     include!("tests/sync_all.rs");
+    include!("tests/sync_all_edges.rs");
+    include!("tests/sync_all_exec.rs");
     include!("tests/perf_r10.rs");
+    include!("tests/perf_r13.rs");
 }

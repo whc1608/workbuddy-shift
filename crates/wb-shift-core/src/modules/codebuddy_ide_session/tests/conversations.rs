@@ -479,16 +479,17 @@ fn conversation_account_uids_maps_known_sessions_only() {
 }
 
 // ---------------------------------------------------------------------------
-// R10-02b 证据生成器（`#[ignore]`：只在出证据时手工运行，不进 CI 门禁）
+// R10-02b 归属边界数字回归（常规回归：自带合成沙箱）
 //
 // 它走的是**生产路径**的两端：
 //   读 = `token_stats::get_statistics`（`GET /api/token-stats` 调的就是它，认 `WB_SHIFT_HOME`）
 //   写 = `copy_db_sessions_in` / `migrate_sessions_in`（本次改动的两个写入点）
 // 因此给出的数字就是页面上的数字，不是从段结构反推出来的。
+//
+// 原本是 `#[ignore]` 的手工证据生成器（要人先设 `R10_02B_EVIDENCE_HOME`，缺变量时静默
+// `return`——那是假绿）。数据全部由本文件自己造（合成 jsonl + 合成 sqlite），本机实测 0.28s，
+// 因此转成常规回归：沙箱建在 `std::env::temp_dir()` 下，不需要任何外部输入。
 // ---------------------------------------------------------------------------
-
-/// 沙箱标记文件：只有带它的目录才允许被清空重建（防止误删真实路径）。
-const EVIDENCE_MARKER: &str = ".r10-02b-sandbox";
 
 /// 证据里用的两个账号（合成 uid，形状与真实 uid 一致）。
 const EVIDENCE_A: &str = "3c2b1a0f9e8d7c6b5a4938271605f4e3";
@@ -556,28 +557,48 @@ fn evidence_snapshot(home: &Path, label: &str) -> Value {
     stats
 }
 
+/// 沙箱家目录夹具：在 `temp_dir()` 下自建，构造时把 `WB_SHIFT_HOME` 指过去。
+///
+/// `WB_SHIFT_HOME` 是**进程级**状态，所以析构必须把原值放回去（派生自「构造时到底有没有设过」
+/// 两种情形，不能一律 `remove_var`）：否则本用例 panic 之后，同进程里并行的用例会读到这个
+/// 残留沙箱、或在真实家目录上读写（AGENTS §8）。
+struct EvidenceHome {
+    root: PathBuf,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl EvidenceHome {
+    fn new() -> Self {
+        let root = temp_root("evidence-ownership");
+        let previous = std::env::var_os(crate::modules::config::HOME_ENV_VAR);
+        std::env::set_var(crate::modules::config::HOME_ENV_VAR, &root);
+        Self { root, previous }
+    }
+}
+
+impl Drop for EvidenceHome {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var(crate::modules::config::HOME_ENV_VAR, value),
+            None => std::env::remove_var(crate::modules::config::HOME_ENV_VAR),
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
 /// 出证据：造沙箱家目录 → 跑真复制 → 跑切号迁移 → 每一步前后各读一次统计。
 ///
-/// 用法（见证据 README）：
-/// `R10_02B_EVIDENCE_HOME=<沙箱家目录> cargo test -p wb-shift-core --lib -- --ignored
-///  evidence_ownership_boundary_numbers --nocapture`
-#[test]
-#[ignore = "R10-02b 证据生成器：设 R10_02B_EVIDENCE_HOME 后手工 --ignored 运行"]
-fn evidence_ownership_boundary_numbers() {
-    let Ok(home) = std::env::var("R10_02B_EVIDENCE_HOME") else {
-        return;
-    };
-    let home = PathBuf::from(home);
-    // 只清带标记的沙箱目录，避免误删真实路径（第一次运行时目录还不存在）。
-    if home.join(EVIDENCE_MARKER).is_file() {
-        std::fs::remove_dir_all(&home).expect("clean sandbox home");
-    }
+/// 输入全部由本用例自己造（见上方常量与本函数体），**不读真实样本、不依赖外部环境变量**：
+/// 缺输入就静默 `return` 是假绿，这条路径在本轮转常规回归时已删除。
+#[tokio::test]
+async fn evidence_ownership_boundary_numbers() {
+    // 与其它改写进程级 `WB_SHIFT_HOME` 的用例共用同一把锁：并行跑时不许读到对方的沙箱。
+    let _env = crate::modules::TEST_ENV_LOCK.lock().await;
+    let sandbox = EvidenceHome::new();
+    let home = &sandbox.root;
     let codebuddy = home.join(".codebuddy");
     let projects = codebuddy.join("projects").join("cb-workspace");
     std::fs::create_dir_all(&projects).expect("create sandbox projects");
-    std::fs::write(home.join(EVIDENCE_MARKER), b"r10-02b evidence sandbox").expect("marker");
-    // 统计侧靠 `WB_SHIFT_HOME` 认沙箱：写完立即生效（`config::home_dir` 每次都读环境变量）。
-    std::env::set_var("WB_SHIFT_HOME", &home);
 
     let now = crate::modules::config::now_ms();
     let hour = 3_600_000i64;
@@ -616,7 +637,7 @@ fn evidence_ownership_boundary_numbers() {
     let index_path = store.join(crate::modules::usage_origin::FILE_NAME);
 
     // 0) 复制 / 迁移之前：两条会话都在账号 A 名下。
-    let before = evidence_snapshot(&home, "0-before");
+    let before = evidence_snapshot(home, "0-before");
     let (a0, b0, t0) = evidence_numbers(&before);
 
     // 1) 真复制：新会话 + 一条「复制之后目标账号自己新增」的记录（input 400,000）。
@@ -646,7 +667,12 @@ fn evidence_ownership_boundary_numbers() {
             .append(true)
             .open(&copy_body)
             .expect("open copy body");
-        file.write_all(evidence_record(now + 1_000, 400_000).as_bytes())
+        // 时间戳必须**晚于**复制/迁移设下的归属边界。原写法是 `now + 1_000`（now 在用例开头取），
+        // 边界取的是操作发生时的真实时钟：本地机器快、1 秒内做完就没事，但 CI 的 Windows runner
+        // 慢（该 job 实测 221 秒），边界会越过 `now + 1_000`，这条「操作后新增」的记录就被算成
+        // 「操作前历史」而归到来源账号 —— 表现为 A 多 400,000、B 少 400,000。改用追加时刻 + 1 小时，
+        // 与机器速度无关（边界一定早于「追加那一刻」）。
+        file.write_all(evidence_record(crate::modules::config::now_ms() + hour, 400_000).as_bytes())
             .expect("append post-copy record");
     }
     // 源会话被清理（用户在源账号里删掉它）：副本里那 210,000 只剩归属边界能救。
@@ -660,13 +686,13 @@ fn evidence_ownership_boundary_numbers() {
         )
         .expect("mark copy source deleted");
 
-    let after_copy = evidence_snapshot(&home, "1-after-copy");
+    let after_copy = evidence_snapshot(home, "1-after-copy");
     let (a1, b1, t1) = evidence_numbers(&after_copy);
 
     // 反事实对照（= 本卡之前的行为）：把归属索引整体移走再读一次。
     let parked = index_path.with_extension("json.parked");
     std::fs::rename(&index_path, &parked).expect("park index");
-    let copy_no_boundary = evidence_snapshot(&home, "1b-after-copy-no-boundary");
+    let copy_no_boundary = evidence_snapshot(home, "1b-after-copy-no-boundary");
     let (a1n, b1n, t1n) = evidence_numbers(&copy_no_boundary);
     // 统计轮次可能顺手新建一份只带 `backfilledAt` 的索引：先删掉再还原。
     let _ = std::fs::remove_file(&index_path);
@@ -688,14 +714,15 @@ fn evidence_ownership_boundary_numbers() {
             .append(true)
             .open(&moved_body)
             .expect("open migrated body");
-        file.write_all(evidence_record(now + 1_000, 30_000).as_bytes())
+        // 同上：必须在追加时刻之后取，否则慢机器上会被算成迁移前历史（CI 实测 A 多 30,000）。
+        file.write_all(evidence_record(crate::modules::config::now_ms() + hour, 30_000).as_bytes())
             .expect("append post-migrate record");
     }
-    let after_move = evidence_snapshot(&home, "2-after-migrate");
+    let after_move = evidence_snapshot(home, "2-after-migrate");
     let (a2, b2, t2) = evidence_numbers(&after_move);
 
     std::fs::rename(&index_path, &parked).expect("park index again");
-    let move_no_boundary = evidence_snapshot(&home, "2b-after-migrate-no-boundary");
+    let move_no_boundary = evidence_snapshot(home, "2b-after-migrate-no-boundary");
     let (a2n, b2n, t2n) = evidence_numbers(&move_no_boundary);
     let _ = std::fs::remove_file(&index_path);
     std::fs::rename(&parked, &index_path).expect("restore index");
@@ -715,7 +742,7 @@ fn evidence_ownership_boundary_numbers() {
     let projects_root = codebuddy.join("projects");
     let parked_projects = codebuddy.join("projects.parked");
     std::fs::rename(&projects_root, &parked_projects).expect("park cli root");
-    let _ = evidence_snapshot(&home, "3-cli-root-missing");
+    let _ = evidence_snapshot(home, "3-cli-root-missing");
     let index_text =
         std::fs::read_to_string(&index_path).expect("index must still exist after the round");
     for key in [&new_id, &EVIDENCE_MOVE_SRC.to_string()] {

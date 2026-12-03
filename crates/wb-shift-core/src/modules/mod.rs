@@ -32,6 +32,8 @@ pub mod process;
 pub mod rate_limit_events;
 pub mod rate_limit_hook;
 pub mod refresh;
+/// 账号原位重登（R13 T1.4）：OAuth 扫码结果写回**既有**账号记录（UID / 档位校验后整代替换凭据）。
+pub mod relogin;
 /// 正文 id 改写（逐行精确等值替换）：两条通道（IDE / WorkBuddy 会话）共用的唯一实现。
 pub(crate) mod rewrite;
 pub mod rotate;

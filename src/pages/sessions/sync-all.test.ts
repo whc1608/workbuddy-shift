@@ -33,6 +33,8 @@ describe("selectSyncAllCandidates", () => {
     expect(candidates.groupIds).toEqual(["g-behind-1", "g-behind-2"]);
     expect(candidates.groupCount).toBe(2);
     expect(candidates.memberCount).toBe(3);
+    // 判不了先后的组不进候选（判据不放宽），但必须数出来给文案用。
+    expect(candidates.unverifiableGroupCount).toBe(1);
   });
 
   it("空列表返回 0 组 0 副本（页面据此隐藏入口）", () => {
@@ -40,7 +42,23 @@ describe("selectSyncAllCandidates", () => {
       groupIds: [],
       groupCount: 0,
       memberCount: 0,
+      unverifiableGroupCount: 0,
     });
+  });
+
+  it("无法判定先后的组只计数、不进候选（issue #62：不能从视野里消失）", () => {
+    const candidates = selectSyncAllCandidates([
+      group("g-behind", "behind", 1),
+      group("g-unknown-1", "unknown", 0),
+      group("g-unknown-2", "unknown", 0),
+      group("g-diverge", "diverge", 0),
+      group("g-missing", "missing", 0),
+    ]);
+
+    // 只有 behind 进候选：unknown 一个都不许进（否则就是把判不了的副本当成可同步）。
+    expect(candidates.groupIds).toEqual(["g-behind"]);
+    expect(candidates.groupCount).toBe(1);
+    expect(candidates.unverifiableGroupCount).toBe(2);
   });
 
   it("缺 behindMemberCount 的老后端按 0 计，不影响是否进入候选", () => {
@@ -87,5 +105,19 @@ describe("syncAllDialogCopy", () => {
     expect(copy.description).toContain("关闭并重开");
     expect(copy.description).toContain("IDEA");
     expect(copy.description).toContain("PyCharm");
+  });
+
+  it("有「无法判定先后」的组时，确认框点名数量并要求人工确认", () => {
+    const copy = syncAllDialogCopy("workbuddy", 2, 3, 4);
+
+    expect(copy.description).toContain("另有 4 个组无法判定先后");
+    expect(copy.description).toContain("人工确认");
+    // 它们不在本次同步范围内，文案不能暗示「会一起同步」。
+    expect(copy.description).toContain("不会自动同步");
+  });
+
+  it("没有「无法判定」的组时（默认 0）文案不出现这句", () => {
+    expect(syncAllDialogCopy("workbuddy", 2, 3).description).not.toContain("无法判定先后");
+    expect(syncAllDialogCopy("workbuddy", 2, 3, 0).description).not.toContain("无法判定先后");
   });
 });

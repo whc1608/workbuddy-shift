@@ -262,209 +262,25 @@ pub(super) fn execute(ctx: &CleanContext, mut plan: Plan) -> Result<Value, Strin
 }
 
 // ---------------------------------------------------------------------------
-// 清理后的关联表同步：`db::remove_group_members` 的行为
+// 清理后的关联表同步：`db::remove_group_members` 的行为（用例体在 `tests/plan.rs`）
 // ---------------------------------------------------------------------------
-// 为什么这套断言放在 plan.rs 而不是 db.rs：`scripts/check-structure.mjs` 要求手写源码
-// ≤500 行（越线必须在 docs/ARCHITECTURE.md 登记豁免），`db.rs` 加上夹具就会越线，而本轮
-// 只允许改这两个文件。被测函数仍由 `db` 提供，本模块只补断言与夹具。
+// 为什么这套断言不放在 `db.rs`，也不留在这个文件里：
+//
+// 1. 被测函数 `remove_group_members` 由 `db.rs` 提供，但断言要造一份合法的关联主表
+//    （`session_links.json`）+ `sessions` 表夹具；`db.rs` 加上夹具就会越过 500 行门禁，
+//    必须去 `docs/ARCHITECTURE.md` 的豁免表登记（能不加就不加）。
+// 2. `plan.rs` 本体同样被这条门禁卡着：本文件只保留「目标 → 计划 → 执行」的生产逻辑，
+//    再多放几条用例就会红——上一轮为了塞下新夹具把这段注释从 6 行压到 2 行，正是
+//    这个阈值的症状。按仓库惯例（`session_groups/tests/`、`session_link/tests/` 同款
+//    `include!` 装配）把用例体移到 `tests/plan.rs`，本文件只留装配与这段说明。
+// 3. 用例名、断言与 `#[cfg(test)]` 语义一律不变，移动只为让文件规模回到阈值内。
+// 4. 夹具必须与被测函数的**同一模块可见性**下运行：`include!` 装进本文件的 `mod tests`，
+//    因此 `use super::*` 能拿到 `plan` 的私有导入（`Value` / `PathBuf` / `json!` /
+//    `remove_group_members`）。放到 crate 级 `tests/` 目录就拿不到这些，只能把导入面
+//    放宽成 `pub`，那是另一种债务。
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::session::{LinkNamespace, SessionPaths};
-    use crate::modules::session_link::{
-        load_store, validate_store, StoreState, LINK_STORE_VERSION,
-    };
-    use crate::modules::variant::WbVariant;
 
-    /// 夹具：独立临时目录，`Drop` 时整棵删除。
-    struct Fx(PathBuf);
-
-    impl Fx {
-        fn new(tag: &str) -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("wb_clean_db_{}_{tag}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).expect("创建临时目录");
-            Self(dir)
-        }
-
-        fn links(&self) -> PathBuf {
-            self.0.join("session_links.json")
-        }
-
-        fn paths(&self) -> SessionPaths {
-            SessionPaths {
-                store_root: self.0.clone(),
-                data_root: PathBuf::new(),
-                auth_file: PathBuf::new(),
-                link_namespace: LinkNamespace::WorkBuddy,
-            }
-        }
-
-        fn put(&self, text: &str) {
-            std::fs::write(self.links(), text).expect("写入主表");
-        }
-
-        fn read(&self) -> Value {
-            serde_json::from_str(&std::fs::read_to_string(self.links()).expect("读主表"))
-                .expect("主表 JSON")
-        }
-
-        /// 同目录下的 `.bak-*` 备份路径（写盘前备份的断言用）。
-        fn backups(&self) -> Vec<PathBuf> {
-            std::fs::read_dir(&self.0)
-                .expect("读临时目录")
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.to_string_lossy().contains(".bak-"))
-                .collect()
-        }
-    }
-
-    impl Drop for Fx {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    /// 一份合法主表：`members` 为 `(memberId, sessionId)`，`pairs` 为成员对，组档位固定 `cn`。
-    fn store_text(revision: u64, members: &[(&str, &str)], pairs: &[[&str; 2]]) -> String {
-        let members: Vec<Value> = members
-            .iter()
-            .map(|(id, session)| {
-                json!({
-                    "memberId": id, "accountId": "acct", "uid": format!("uid-{id}"),
-                    "sessionId": session, "variant": "cn", "state": "active", "linkedAt": 1,
-                })
-            })
-            .collect();
-        let pairs: Vec<Value> = pairs
-            .iter()
-            .map(|[a, b]| {
-                json!({
-                    "memberIds": [a, b], "baselineRef": format!("ref-{a}-{b}"),
-                    "normalizationVersion": 1,
-                })
-            })
-            .collect();
-        let store = json!({
-            "version": LINK_STORE_VERSION, "revision": revision,
-            "groups": [{
-                "id": "g-1", "variant": "cn", "createdAt": 1,
-                "members": members, "pairBases": pairs,
-            }],
-        });
-        serde_json::to_string_pretty(&store).expect("序列化主表")
-    }
-
-    /// 删掉组里一个成员：只摘引用它的配对，其余配对与成员一律不动。
-    #[test]
-    fn removing_member_drops_only_dangling_pairs() {
-        let fx = Fx::new("drop-pair");
-        let original = store_text(
-            3,
-            &[("m-1", "sess-1"), ("m-2", "sess-2"), ("m-3", "sess-3")],
-            &[["m-1", "m-2"], ["m-2", "m-3"]],
-        );
-        fx.put(&original);
-        remove_group_members(&fx.0, WbVariant::Cn, &["sess-1".to_string()]).expect("同步关联表");
-        let store = fx.read();
-        let group = &store["groups"][0];
-        let ids: Vec<&str> = group["members"]
-            .as_array()
-            .expect("成员数组")
-            .iter()
-            .map(|member| member["memberId"].as_str().expect("memberId"))
-            .collect();
-        assert_eq!(ids, vec!["m-2", "m-3"], "只摘命中的成员");
-        let pairs = group["pairBases"].as_array().expect("配对数组");
-        assert_eq!(pairs.len(), 1, "引用已删成员的配对必须摘除，其余保留");
-        assert_eq!(pairs[0]["memberIds"], json!(["m-2", "m-3"]));
-        assert_eq!(store["revision"], 4, "改写后 revision +1");
-        match load_store(&fx.paths()) {
-            StoreState::Ready(store) => {
-                validate_store(&store).expect("摘掉失效配对后整库必须通过校验")
-            }
-            other => panic!("期望 Ready，实际 {other:?}"),
-        }
-        let backups = fx.backups();
-        assert_eq!(backups.len(), 1, "写盘前必须留下同目录 .bak 备份");
-        assert_eq!(
-            std::fs::read_to_string(&backups[0]).expect("读备份"),
-            original,
-            "备份必须是写盘前的内容"
-        );
-    }
-
-    /// 主表不可用（坏 JSON）→ 返回 Err，主表逐字节保留、不产生备份。
-    #[test]
-    fn unavailable_store_errors_and_keeps_bytes() {
-        let fx = Fx::new("unavailable");
-        let broken = "{\"version\":1,\"revision\":0,\"groups\":[";
-        fx.put(broken);
-        let error = remove_group_members(&fx.0, WbVariant::Cn, &["sess-1".to_string()])
-            .expect_err("主表不可用时必须报错，不得静默");
-        assert!(
-            error.contains("同步记录已损坏"),
-            "必须透传不可用原因：{error}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(fx.links()).expect("读主表"),
-            broken,
-            "主表必须原样保留"
-        );
-        assert!(fx.backups().is_empty(), "不可用时不得产生备份");
-    }
-
-    /// 锁建不起来（`locks` 位置被占成普通文件）→ 返回 Err、不 panic、不改主表。
-    #[test]
-    fn lock_unavailable_errors_without_panic() {
-        let fx = Fx::new("lock-file");
-        let original = store_text(3, &[("m-1", "sess-1")], &[]);
-        fx.put(&original);
-        std::fs::write(fx.0.join("locks"), b"occupied").expect("占用 locks 位置");
-        let error = remove_group_members(&fx.0, WbVariant::Cn, &["sess-1".to_string()])
-            .expect_err("锁不可用时必须报错");
-        assert!(
-            error.contains("同步记录暂时不可用"),
-            "必须报锁不可用：{error}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(fx.links()).expect("读主表"),
-            original,
-            "未取到锁时不得改主表"
-        );
-    }
-
-    /// 没有成员命中：文件缺失时不创建，文件存在时内容与 mtime 都不变。
-    #[test]
-    fn no_matching_member_leaves_store_untouched() {
-        let missing = Fx::new("no-match-missing");
-        remove_group_members(&missing.0, WbVariant::Cn, &["sess-x".to_string()])
-            .expect("首次使用无副作用");
-        assert!(!missing.links().exists(), "首次使用不得凭空创建主表");
-
-        let fx = Fx::new("no-match");
-        let original = store_text(3, &[("m-1", "sess-1")], &[]);
-        fx.put(&original);
-        let mtime = std::fs::metadata(fx.links())
-            .expect("读主表元信息")
-            .modified()
-            .expect("mtime");
-        remove_group_members(&fx.0, WbVariant::Cn, &["sess-x".to_string()])
-            .expect("无命中时无副作用");
-        assert_eq!(
-            std::fs::read_to_string(fx.links()).expect("读主表"),
-            original,
-            "内容不得改写"
-        );
-        assert_eq!(
-            std::fs::metadata(fx.links())
-                .expect("读主表元信息")
-                .modified()
-                .expect("mtime"),
-            mtime,
-            "mtime 不得变化（不得空转写盘）"
-        );
-    }
+    include!("tests/plan.rs");
 }

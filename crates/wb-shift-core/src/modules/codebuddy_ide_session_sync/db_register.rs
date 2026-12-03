@@ -50,12 +50,14 @@ pub(crate) fn register_copied_in_db(
         if let Err(reason) = register_one(
             paths,
             variant,
-            &source_uid,
-            &target_uid,
-            source_id,
-            target_id,
-            &source_content,
-            &target_content,
+            RegisterPair {
+                source_uid: &source_uid,
+                target_uid: &target_uid,
+                source_id,
+                target_id,
+                source_content: &source_content,
+                target_content: &target_content,
+            },
         ) {
             errors.push(json!({
                 "conversationId": source_id,
@@ -69,18 +71,51 @@ pub(crate) fn register_copied_in_db(
     errors
 }
 
+/// 一次登记涉及的双方现场：两侧身份、两侧 session id、两份已确认可读的内容状态。
+///
+/// 字段名自带方向（`source_*` 是「源」，`target_*` 是「副本」），把原本四个相邻同类型的
+/// `&str` 变成四个**按名字取**的字段，实参写反在语法上不可能写出来。
+struct RegisterPair<'a> {
+    source_uid: &'a str,
+    target_uid: &'a str,
+    source_id: &'a str,
+    target_id: &'a str,
+    source_content: &'a ContentState,
+    target_content: &'a ContentState,
+}
+
 /// 登记一对成员：比对双方摘要（必须逐行一致），写组 / 成员 / 配对基线。
-#[allow(clippy::too_many_arguments)]
+///
+/// # 参数分组的由来
+///
+/// 曾经是 8 个平铺参数、靠 clippy 的 `too_many_arguments` 豁免（R13 技术债轮登记）。
+/// 本轮按当时的「后续计划」，把「双方现场」收成 [`RegisterPair`]，签名降到 3 个（`paths`、
+/// `variant`、`pair`），豁免删除。分组只改**取值方式**，不改任何语义。
+///
+/// **被收掉的风险**：`source_uid` / `target_uid` / `source_id` / `target_id` 原本是
+/// **四个相邻同类型** `&str`，写反编译通过且后果最重——`with_link_store_write` 里按
+/// 「`source_uid` + `source_id`」找组、找不到就新建，错位会把别的账号的会话挂进这个组，
+/// 并留下一条指向不存在配对的基线（`validate_store` 只校验结构自洽，未必拦得住语义错位）。
+/// `source_content` / `target_content` 也是同类型相邻，但这一对写反**基本无害**：逐行摘要
+/// 一致才往下走，而走到下面时两侧摘要本来就相同，基线取哪一份都是同一份——真正要盯的是
+/// 上面四个 `&str`。**这条事实在收成结构体后依旧成立**：摘要比对仍是进入写库前的唯一
+/// 门槛（`line_digests` 不等就 `Err`），不会因为字段带了名字就放宽或收紧。
+/// 兜底：本模块没有专用单测，只有 `session_groups` 侧「复制后自动登记」的链路用例能间接
+/// 覆盖一半；正因为覆盖面弱，字段名里方向必须一直写全（`oldId` → `source_id`、
+/// `newId` → `target_id`）。
 fn register_one(
     paths: &SessionPaths,
     variant: WbVariant,
-    source_uid: &str,
-    target_uid: &str,
-    source_id: &str,
-    target_id: &str,
-    source_content: &ContentState,
-    target_content: &ContentState,
+    pair: RegisterPair<'_>,
 ) -> Result<(), String> {
+    let RegisterPair {
+        source_uid,
+        target_uid,
+        source_id,
+        target_id,
+        source_content,
+        target_content,
+    } = pair;
     let (ContentState::Ready(source), ContentState::Ready(target)) =
         (source_content, target_content)
     else {

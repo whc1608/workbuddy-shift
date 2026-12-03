@@ -180,8 +180,40 @@ pub struct RecoveryReport {
 }
 
 impl RecoveryReport {
+    /// 没有任何异常项（可重试的也算异常）。
+    ///
+    /// 这是**复制准入闸门**的口径（`session/copy/plan.rs`）：可重试项同样说明现场没收敛，
+    /// 此时不得继续写第二个副本。报告口径要看「有没有必须人工处理的」，用
+    /// [`Self::blocking_issues`]——两者不可互相替代，所以本方法**不**改成
+    /// `blocking_issues().is_empty()`。
     pub fn is_clean(&self) -> bool {
         self.needs_recovery.is_empty()
+    }
+
+    /// 必须人工处理的异常项（`retryable == false`）：不得盲目重放，也不能自动重试。
+    ///
+    /// 与 [`Self::is_clean`] 不可互相替代：`is_clean()` 回答「有没有任何异常项」（复制准入
+    /// 用），本方法回答「有没有必须人工处理的」（报告用）。可重试项（映射库/文件暂不可用
+    /// 等瞬时 IO）下次同步会自动重试，报成「需要人工处理」只会让用户白等一条假警报。
+    ///
+    /// 返回 `Vec<&RecoveryIssue>` 而不是子切片：两类项在 `needs_recovery` 里是交错的，
+    /// 没有连续区间可取；调用方只用 `is_empty()` / `len()` / 迭代。
+    pub fn blocking_issues(&self) -> Vec<&RecoveryIssue> {
+        self.needs_recovery
+            .iter()
+            .filter(|issue| !issue.retryable)
+            .collect()
+    }
+
+    /// 可重试的异常项（`retryable == true`）：下次同步会自动重试，不阻断本次复制。
+    ///
+    /// 单独给访问器的原因见 [`Self::blocking_issues`]：报告需要区分「可重试」与
+    /// 「必须人工处理」，两者之和恒等于 `needs_recovery.len()`。
+    pub fn retryable_issues(&self) -> Vec<&RecoveryIssue> {
+        self.needs_recovery
+            .iter()
+            .filter(|issue| issue.retryable)
+            .collect()
     }
 
     /// 本次恢复是否什么都没做（宿主据此决定是否回报详情）。

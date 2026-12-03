@@ -100,6 +100,37 @@ fn account_entry_never_leaks_secrets() {
     assert_eq!(entry["expiresAt"], 1_763_000_000_000i64);
 }
 
+/// 续期未保存的原因（R13 T1.4）：有值时多一个键，没有时**键不存在**。
+///
+/// CLI 列表是白名单投影，加字段必须同时守住「不泄漏 token」——原因文案来自账号库的
+/// `refresh_failed_reason`，本身不含凭据。
+#[test]
+fn account_entry_reports_refresh_failure_only_when_present() {
+    let healthy = account_entry(&json!({"id": "acct_1", "uid": "uid_1"}), None);
+    assert!(
+        healthy.get("refreshFailureReason").is_none(),
+        "没有失败原因时不得下发该键：{healthy}"
+    );
+
+    let failed = account_entry(
+        &json!({
+            "id": "acct_1",
+            "uid": "uid_1",
+            "refresh_failed_at": 1_700_000_000_000i64,
+            "refresh_failed_reason": "续期暂时失败（code=-1）",
+            "access_token": "SECRET-ACCESS",
+        }),
+        None,
+    );
+    assert_eq!(failed["refreshFailureReason"], "续期暂时失败（code=-1）");
+    assert!(
+        !serde_json::to_string(&failed)
+            .unwrap()
+            .contains("SECRET-ACCESS"),
+        "新增字段不得顺带带出凭据"
+    );
+}
+
 /// 没有邮箱/备注时展示名必须回退到昵称（AI 靠它给人看的名字）。
 #[test]
 fn account_entry_name_falls_back_to_nickname() {

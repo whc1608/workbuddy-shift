@@ -1,8 +1,12 @@
 import type {
   DiscardedSessionWrite,
+  LegacyLinkImportPreview,
+  LegacyLinkImportReport,
+  LegacyLinkImportStatus,
   PendingSessionWrite,
   Session,
   SessionCopyReport,
+  SessionCopyPreview,
   SessionLinksPreview,
   SessionSyncMode,
   SessionGroupAllSafeReport,
@@ -47,6 +51,9 @@ export function listAccountSessions(accountId: string, client?: SessionGroupClie
  *
  * `copyMemory` 为复制弹窗里**默认不勾**的「同时复制工作记忆（MEMORY.md）」：
  * 不勾时请求体不带该字段（后端缺省 false），后端连源文件都不读。
+ *
+ * `migrateSessionIds` 是用户**显式勾选迁移**的会话（issue #59）：命中的改归属、保留原 id，
+ * 源账号不再显示；不传时请求体不带该字段，行为与改造前逐字一致（全部按复制处理）。
  */
 export function copySessionsCross(
   sourceAccountId: string,
@@ -55,6 +62,7 @@ export function copySessionsCross(
   ignoreAuxData?: boolean,
   copyMemory?: boolean,
   dropDamagedLines?: boolean,
+  migrateSessionIds?: string[],
 ): Promise<SessionCopyReport & { variant?: WbVariant }> {
   return call("copy_sessions_cross", {
     sourceAccountId,
@@ -66,6 +74,28 @@ export function copySessionsCross(
     ...(copyMemory ? { copyMemory: true } : {}),
     // 只由二次确认框的「跳过并继续」传 true：缺省 false 时坏行照旧拒绝（fail-closed）。
     ...(dropDamagedLines ? { dropDamagedLines: true } : {}),
+    // 只在用户逐条勾选迁移时传：空数组等于没勾，请求体不带该字段（缺省仍是复制）。
+    ...(migrateSessionIds && migrateSessionIds.length > 0
+      ? { migrateSessionIds }
+      : {}),
+  });
+}
+
+/**
+ * 预览勾选的会话「这次会复用还是新增」以及能否迁移（只读，issue #59）。
+ *
+ * `sourceAccountId` 不传表示来源是当前登录账号（切号弹窗视角）；传了按跨档入口处理
+ * （会话管理页视角）。返回的 `plan` / `migration` 全部由后端判定，前端不得自行推断。
+ */
+export function previewSessionCopy(
+  targetAccountId: string,
+  sessionIds: string[],
+  sourceAccountId?: string,
+): Promise<SessionCopyPreview> {
+  return call("preview_session_copy", {
+    targetAccountId,
+    sessionIds,
+    ...(sourceAccountId ? { sourceAccountId } : {}),
   });
 }
 
@@ -299,4 +329,57 @@ export async function pendingSessionWrites(): Promise<PendingSessionWrite[]> {
  */
 export function discardSessionWrite(operationId: string): Promise<DiscardedSessionWrite> {
   return call("session_discard_write", { operationId });
+}
+
+// ---------------------------------------------------------------------------
+// 旧版关联导入（issue #58）
+// ---------------------------------------------------------------------------
+
+/**
+ * 首次检测：只回答「有没有旧版关联数据、多少组多少成员」，不写任何文件。
+ *
+ * 界面用它决定要不要提示一次；提示可以被「稍后再看」关掉，但关掉只是不再主动提示，
+ * 设置页的手动入口照旧可用。
+ */
+export function legacyLinkImportStatus(
+  client: SessionGroupClient = "workbuddy",
+): Promise<LegacyLinkImportStatus> {
+  return call("legacy_link_import_status", { client });
+}
+
+/**
+ * 分类预览：四类分组 + 汇总计数 + 待写入规模（只读）。
+ *
+ * 「能不能导」由后端一处判定，前端只负责展示；执行时后端会重新算一遍，
+ * 因此预览与执行不会因为中间状态变化而各说一套。
+ */
+export function legacyLinkImportPreview(
+  client: SessionGroupClient = "workbuddy",
+): Promise<LegacyLinkImportPreview> {
+  return call("legacy_link_import_preview", { client });
+}
+
+/**
+ * 执行导入：写入关联组与（能证明的）配对同步进度。
+ *
+ * `importUnrecoverable` 决定是否连「历史进度不可恢复」的组一起导入——那些组的成员关系
+ * 仍会保留，只是不写同步进度。后端可中断、可重试、幂等：重复导入计入 `alreadyPresentGroups`
+ * 而不是把同一批组写两遍。
+ */
+export function legacyLinkImportApply(args: {
+  client?: SessionGroupClient;
+  importUnrecoverable: boolean;
+}): Promise<LegacyLinkImportReport> {
+  if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
+  return call("legacy_link_import_apply", {
+    client: args.client ?? "workbuddy",
+    importUnrecoverable: args.importUnrecoverable,
+  });
+}
+
+/** 记下「稍后再看」：只影响是否再主动提示，不影响能否导入。 */
+export function legacyLinkImportDismiss(
+  client: SessionGroupClient = "workbuddy",
+): Promise<{ dismissed: boolean }> {
+  return call("legacy_link_import_dismiss", { client });
 }

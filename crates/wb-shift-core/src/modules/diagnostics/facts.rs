@@ -697,19 +697,27 @@ pub fn read_credential_events(path: &Path, limit: usize) -> Vec<CredentialEvent>
     events
 }
 
-/// 各 outcome 计数（`refreshed` / `adopted` / `kept_plaintext` / `skipped_encrypted` /
-/// `temporarily_failed` / `failed`），供 `[刷新与保活]` 使用。
+/// 各 outcome 计数，供 `[刷新与保活]` 使用。
 ///
 /// 按每行的 `count` **求和**：节流把 5 次失败压成一行 `count=5`，若仍按行数计，
 /// 诊断会告诉用户「只失败了 1 次」。
+///
+/// 名字**直接取** `credential_events` 的 action 常量，不再手写字符串：旧实现的字面量
+/// （`temporarily_failed` / `failed`）与真正写入事件日志的 action（`refresh_failed`）
+/// 对不上，于是这两项在报告里恒为 0 —— 「吊销了 3 个账号」会被渲染成 `failed=0`。
+/// 同名是 [`crate::modules::credential_events`] 的契约（action 与 `refresh_outcome` 同名），
+/// 手写第二份词表必然再次漂移。
+///
+/// `persist_failed`（issue #202）单列一档：续期成功但**没落盘**不能算进 `refreshed`
+/// （会掩盖「账号下次要重新登录」），也不是 `refresh_failed`（账号本身没失效）。
 pub fn outcome_counts(events: &[CredentialEvent]) -> Vec<(&'static str, usize)> {
     const OUTCOMES: [&str; 6] = [
-        "refreshed",
-        "adopted",
-        "kept_plaintext",
-        "skipped_encrypted",
-        "temporarily_failed",
-        "failed",
+        crate::modules::credential_events::ACTION_REFRESHED,
+        crate::modules::credential_events::ACTION_ADOPTED,
+        crate::modules::credential_events::ACTION_KEPT_PLAINTEXT,
+        crate::modules::credential_events::ACTION_SKIPPED_ENCRYPTED,
+        crate::modules::credential_events::ACTION_REFRESH_FAILED,
+        crate::modules::credential_events::ACTION_PERSIST_FAILED,
     ];
     OUTCOMES
         .iter()

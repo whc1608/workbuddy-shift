@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "baselineRef": "26c2e9fc-9836-48a2-9853-180f89ffd2f4",
+  "normalizationVersion": 1,
+  "createdAt": 1796253772636,
+  "recordCount": 2,
+  "totalDigest": "d8e6ddc3f045d49ce890799c361e946928f6480b7d653a2b2ee68f447c5ea9e3",
+  "lineDigests": [
+    "9bdd7f9abfee1d28d53475599a9ea150eb0793d497736a4c3fdd43b9655f5e47",
+    "03ac4679b68f6475c2a944d982695d8303e5809d23abe614228123496ebef07f"
+  ]
+}

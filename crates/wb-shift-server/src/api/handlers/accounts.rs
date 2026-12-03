@@ -228,12 +228,17 @@ pub(crate) async fn api_import_accounts_encrypted(
 // ---------------------------------------------------------------------------
 
 /// POST /api/oauth/start —— 发起扫码登录（body 可选 `variant`，缺省国内版）。
-pub(crate) async fn api_oauth_start(body: Option<Json<VariantRequest>>) -> Response {
-    let variant = WbVariant::parse(
-        body.as_ref()
-            .and_then(|Json(request)| request.variant.as_deref()),
-    );
-    match oauth::oauth_start(variant).await {
+///
+/// `reloginAccountId`（R13 T1.4）缺省 = 首次添加账号（行为与改造前逐字一致）；
+/// 带上它 = 原位重登，凭据写回该账号记录，UID / 档位不一致由 core 拒写。
+pub(crate) async fn api_oauth_start(body: Option<Json<OAuthStartRequest>>) -> Response {
+    let request = body.as_ref().map(|Json(request)| request);
+    let variant = WbVariant::parse(request.and_then(|request| request.variant.as_deref()));
+    let result = match request.and_then(|request| request.relogin_account_id.as_deref()) {
+        Some(account_id) => oauth::oauth_start_relogin(variant, account_id).await,
+        None => oauth::oauth_start(variant).await,
+    };
+    match result {
         Ok(v) => json_ok(v),
         Err(e) => json_err(e, StatusCode::BAD_REQUEST),
     }
@@ -293,6 +298,7 @@ pub(crate) async fn api_switch(
             request.share_sessions,
             &request.copy_session_ids,
             &sync_selections,
+            request.archive_claimed,
         )
     })
     .await;

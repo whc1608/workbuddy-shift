@@ -26,6 +26,13 @@ pub(super) fn skips_refresh_before_retry(variant: WbVariant, resp: &Value) -> bo
 pub(super) static CHECKIN_ENDPOINT_OVERRIDE: std::sync::Mutex<Option<(String, String)>> =
     std::sync::Mutex::new(None);
 
+/// 账号没有任何可用登录凭据时的**可行动**文案（不把用户引向代理 / 网关）。
+///
+/// 判据见 [`has_any_credential`]（与积分 / 旅行共用同一份实现）。文案留在本模块：
+/// 签到场景的下一步是「重新登录后签到」，与「查看积分」不是同一句话。
+pub(super) const MISSING_CREDENTIAL_MESSAGE: &str =
+    "该账号没有可用的登录凭据，无法签到，请重新登录";
+
 #[cfg(test)]
 fn test_checkin_endpoint(account: &Value) -> Option<String> {
     // `CHECKIN_ENDPOINT_OVERRIDE` 是单测的注入点：中毒只可能来自用例自身 panic，
@@ -67,6 +74,16 @@ async fn checkin_request_once_with_account(
         Err(err) => return (json!({"code": -2, "message": err}), account),
     };
     let mut working_account = resolved.unwrap_or(account);
+    // 凭据缺失（账号库里连一个 token 都没有）：**一个字节都不发**，直接给可行动文案。
+    // 否则 `build_auth_headers` 会兜底成空 `Bearer`，网关回整页 HTML，被判成
+    // `GatewayHtml`，界面显示「可能是代理或网关拦截」——真因是没凭据，用户被引错方向。
+    // 顺序必须在信封判定（上面的 `resolve_or_envelope_error`）**之后**：信封那条更具体。
+    if !has_any_credential(&working_account) {
+        return (
+            json!({"code": -2, "message": MISSING_CREDENTIAL_MESSAGE}),
+            working_account,
+        );
+    }
     let url = format!("{}{path}", checkin_endpoint(&working_account, variant));
     let headers = build_auth_headers(&working_account);
     let mut resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;

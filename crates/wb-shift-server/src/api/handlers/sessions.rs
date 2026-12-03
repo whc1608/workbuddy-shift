@@ -57,11 +57,13 @@ pub(crate) async fn api_copy_sessions(
     // 档位取目标账号自身（源 uid 也从该档位的登录态读）。
     let variant = account::variant_of(&target);
     // 与桌面端同形：直接返回 core 的复制报告（copied / alreadyLinked / errors / needsRecovery）。
-    let mut report = match session::copy_sessions_for_switch_opts(
+    let mut report = match session::copy_sessions_for_switch_opts_with_migrate(
         &target,
         &request.session_ids,
         session::CopyOptions::new(request.ignore_aux_data, request.copy_memory)
             .with_drop_damaged_lines(request.drop_damaged_lines),
+        // 缺省为空：未勾选迁移时全部按复制处理（旧前端逐字兼容）。
+        &request.migrate_session_ids,
     ) {
         Ok(report) => report,
         Err(error) => {
@@ -91,12 +93,14 @@ pub(crate) async fn api_copy_sessions_cross(
         return json_err("目标账号不存在".to_string(), StatusCode::BAD_REQUEST);
     };
     let target_variant = account::variant_of(&target);
-    let mut report = match session::copy_sessions_cross_opts(
+    let mut report = match session::copy_sessions_cross_opts_with_migrate(
         &source,
         &target,
         &request.session_ids,
         session::CopyOptions::new(request.ignore_aux_data, request.copy_memory)
             .with_drop_damaged_lines(request.drop_damaged_lines),
+        // 缺省为空：未勾选迁移时全部按复制处理（旧前端逐字兼容）。
+        &request.migrate_session_ids,
     ) {
         Ok(report) => report,
         Err(error) => {
@@ -106,6 +110,47 @@ pub(crate) async fn api_copy_sessions_cross(
     // 与同档端点同形：`variant` 恒为目标档（前端按目标账号渲染）。
     report["variant"] = json!(target_variant.as_str());
     json_ok(report)
+}
+
+/// POST /api/sessions/copy-preview —— 预览勾选会话「会复用还是新增」以及能否迁移（只读）。
+///
+/// 与桌面端 `preview_session_copy` 同形：`sourceAccountId` 缺省表示来源是当前登录账号
+/// （同档），显式给出时按跨档入口处理。只读，不写任何会话数据。
+pub(crate) async fn api_session_copy_preview(
+    body: Result<Json<PreviewSessionCopyRequest>, JsonRejection>,
+) -> Response {
+    let request = match parse_body(body) {
+        Ok(request) => request,
+        Err(rejection) => return invalid_body(rejection),
+    };
+    if request.target_account_id.trim().is_empty() {
+        return json_err("缺少 targetAccountId".to_string(), StatusCode::BAD_REQUEST);
+    }
+    let Some(target) = account::find_account(&request.target_account_id) else {
+        return json_err("目标账号不存在".to_string(), StatusCode::BAD_REQUEST);
+    };
+    let source_id = request
+        .source_account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let preview = match source_id {
+        Some(source_id) => {
+            let Some(source) = account::find_account(source_id) else {
+                return json_err("源账号不存在".to_string(), StatusCode::BAD_REQUEST);
+            };
+            session::session_copy_preview_cross(&source, &target, &request.session_ids)
+        }
+        None => session::session_copy_preview(
+            account::variant_of(&target),
+            &target,
+            &request.session_ids,
+        ),
+    };
+    match preview {
+        Ok(report) => json_ok(report),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
 }
 
 /// POST /api/session-links/preview —— 预览当前账号 → 目标账号的关联会话同步项。

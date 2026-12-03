@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { copySessionsCross, getCreditExpiry, getDevEnvironment, getStatus } from "./api";
+import { copySessionsCross, getCreditExpiry, getDevEnvironment, getStatus, previewSessionCopy } from "./api";
 
 /**
  * webui（浏览器）模式下的 HTTP 请求地址构造。
@@ -140,5 +140,57 @@ describe("copySessionsCross 的工作记忆开关", () => {
     expect(body.copyMemory).toBe(true);
     // 忽略账本仍是独立的开关：没传就保持不出现。
     expect("ignoreAuxData" in body).toBe(false);
+  });
+});
+
+/**
+ * 主动迁移（issue #59）是**用户逐条勾选**才生效的可选行为：不勾时请求体里不出现
+ * `migrateSessionIds`，后端按缺省（全部复制）处理，与改造前逐字一致。
+ */
+describe("copySessionsCross 的迁移勾选", () => {
+  it("未勾选迁移时请求体不带 migrateSessionIds", async () => {
+    const fetchMock = stubFetch();
+
+    await copySessionsCross("acc-src", "acc-dst", ["s1"]);
+
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    expect("migrateSessionIds" in body).toBe(false);
+  });
+
+  it("勾选迁移后只把勾选的 id 传给后端", async () => {
+    const fetchMock = stubFetch();
+
+    await copySessionsCross("acc-src", "acc-dst", ["s1", "s2"], false, false, false, ["s2"]);
+
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    expect(body.migrateSessionIds).toEqual(["s2"]);
+    // 勾选集合与迁移集合是两件事：未勾迁移的那条仍然会被复制。
+    expect(body.sessionIds).toEqual(["s1", "s2"]);
+  });
+});
+
+/** 预览是只读接口：请求体只带账号与勾选集合，不带任何开关字段。 */
+describe("previewSessionCopy 的请求形状", () => {
+  it("同档预览不传 sourceAccountId", async () => {
+    const fetchMock = stubFetch();
+
+    await previewSessionCopy("acc-dst", ["s1"]);
+
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/api/sessions/copy-preview");
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    expect(body).toEqual({ targetAccountId: "acc-dst", sessionIds: ["s1"] });
+  });
+
+  it("显式来源账号时带上 sourceAccountId", async () => {
+    const fetchMock = stubFetch();
+
+    await previewSessionCopy("acc-dst", ["s1"], "acc-src");
+
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    expect(body.sourceAccountId).toBe("acc-src");
   });
 });

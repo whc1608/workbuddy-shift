@@ -15,8 +15,30 @@ import type {
 
 /** In-flight credit fetches, shared so a remount does not start a second round. */
 const creditInflight = new Set<string>();
+/**
+ * 每个账号「最近一次发起」的积分取数序号。
+ *
+ * 手动刷新与静默轮询会重叠：两次 `force` 刷新可能**先发后回**，旧响应落地就会把
+ * 后发先回的新余额/新时间戳盖掉（页面上表现为「刚刷出来的数字又跳回旧的」）。
+ * 每次发起取数时把序号 +1，响应回来时只有序号仍等于最新值的才允许写 store。
+ *
+ * 模块级普通 Map：不持久化、不进 store，页面卸载与重挂载之间仍然连续。
+ */
+const creditRequestSeq = new Map<string, number>();
 /** 状态查询按档位各留一个在途请求，避免切档位时复用另一档位的结果。 */
 let statusInflight: { variant: WbVariant; promise: Promise<AppStatus> } | undefined;
+
+/** 认领一次取数，返回本次请求的序号（同账号单调递增）。 */
+function claimCreditRequest(id: string): number {
+  const seq = (creditRequestSeq.get(id) ?? 0) + 1;
+  creditRequestSeq.set(id, seq);
+  return seq;
+}
+
+/** 本次响应是否仍属「最新一次发起」——乱序返回的旧请求不得写 store。 */
+function isLatestCreditRequest(id: string, seq: number): boolean {
+  return creditRequestSeq.get(id) === seq;
+}
 
 function fetchStatus(variant: WbVariant): Promise<AppStatus> {
   if (!statusInflight || statusInflight.variant !== variant) {
@@ -140,6 +162,8 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
   async deleteAccount(id: string) {
     await api.deleteAccount(id);
     creditInflight.delete(id);
+    // 让该账号的在途响应失效：账号都删了，迟到的响应不该再往 store 里写余额/时间戳。
+    creditRequestSeq.delete(id);
     const { creditMap, creditLoadingMap, creditUpdatedAtMap } = get();
     const nextCredits = { ...creditMap };
     const nextLoading = { ...creditLoadingMap };
@@ -200,11 +224,22 @@ async function loadCredits(accountIds: string[], force: boolean, silent: boolean
 
   await Promise.all(
     toFetch.map(async (id) => {
+      const seq = claimCreditRequest(id);
       const result = await fetchCreditExpiry(id);
       creditInflight.delete(id);
+      // 乱序保护：更晚发起的那次刷新已经认领了序号，本次响应已过期——连 `creditMap`
+      // 都不能覆盖（数据整体换了一份），直接丢弃。
+      if (!isLatestCreditRequest(id, seq)) return;
+      const finishedAt = Date.now();
       useAccountsStore.setState((s) => ({
         creditMap: { ...s.creditMap, [id]: result },
-        creditUpdatedAtMap: { ...s.creditUpdatedAtMap, [id]: Date.now() },
+        // 只有**成功**才推进「最近一次采集时间」：`creditUpdatedAtMap` 是积分页头部
+        // 「当前数据更新于」的候选来源，失败也写会把「上次失败尝试的时刻」冒充成数据
+        // 更新时间，而且一次失败会覆盖掉前一次成功的时间。
+        // 失败时**保留**上一次成功时间（不清空）：历史成功时间仍然可读。
+        creditUpdatedAtMap: result.ok
+          ? { ...s.creditUpdatedAtMap, [id]: finishedAt }
+          : s.creditUpdatedAtMap,
         creditLoadingMap: silent ? s.creditLoadingMap : { ...s.creditLoadingMap, [id]: false },
       }));
     }),
@@ -214,9 +249,10 @@ async function loadCredits(accountIds: string[], force: boolean, silent: boolean
     lastCreditRefreshAt: Date.now(),
     refreshingCredits: silent ? s.refreshingCredits : force ? false : s.refreshingCredits,
   }));
-  // 账号页刷新过的积分必须让积分统计页认账（`force` 即用户主动刷新，静默轮询不算）：
+  // 账号页刷新过的积分必须让积分统计页认账（`force` 即用户主动刷新，静默轮询不算
+  // ——静默轮询也清缓存的话，积分页每次轮询后都要做一次没必要的全量重算）：
   // 统计接口会把账号积分折算进本地快照与「账号」维度，缓存不清的话，切到积分页仍读到
   // 刷新前的旧数字——这正是「两边刷新不能互认」的直接来源。只清缓存值、不触发请求：
   // 积分页下次挂载 / 轮询自然会真正回读后端，不在账号页后台偷偷拉统计。
-  if (force) invalidateCreditStatisticsCache();
+  if (force && !silent) invalidateCreditStatisticsCache();
 }

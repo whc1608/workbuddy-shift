@@ -1,0 +1,106 @@
+{
+  "version": 1,
+  "revision": 7,
+  "groups": [
+    {
+      "id": "01a3ba89-3849-49ed-b69d-93a0cd04c544",
+      "variant": "cn",
+      "createdAt": 1796253771675,
+      "members": [
+        {
+          "memberId": "5981addf-9498-4a8d-8766-41d3841a1a33",
+          "accountId": "acc-uid-a",
+          "uid": "uid-a",
+          "sessionId": "s1",
+          "variant": "cn",
+          "state": "active",
+          "linkedAt": 1796253771675,
+          "lastSyncedAt": null
+        },
+        {
+          "memberId": "95305653-be94-400f-952d-ff8c2ada4236",
+          "accountId": "acc-uid-b",
+          "uid": "uid-b",
+          "sessionId": "160ccf73-211e-4961-a66c-68427a57e8d8",
+          "variant": "cn",
+          "state": "active",
+          "linkedAt": 1796253771675,
+          "lastSyncedAt": 1796253774299
+        },
+        {
+          "memberId": "4e4f57ee-4a75-4711-942e-579b6d57a8b7",
+          "accountId": "acc-uid-c",
+          "uid": "uid-c",
+          "sessionId": "2531342c-095f-4ba7-8400-9ac94b4b2f44",
+          "variant": "cn",
+          "state": "active",
+          "linkedAt": 1796253772636,
+          "lastSyncedAt": 1796253775056
+        }
+      ],
+      "pairBases": [
+        {
+          "memberIds": [
+            "5981addf-9498-4a8d-8766-41d3841a1a33",
+            "95305653-be94-400f-952d-ff8c2ada4236"
+          ],
+          "baselineRef": "7aa719a4-49d7-4ec1-b777-d721fe057a75",
+          "normalizationVersion": 1
+        },
+        {
+          "memberIds": [
+            "4e4f57ee-4a75-4711-942e-579b6d57a8b7",
+            "5981addf-9498-4a8d-8766-41d3841a1a33"
+          ],
+          "baselineRef": "ab93e386-8677-434d-a914-625178f71610",
+          "normalizationVersion": 1
+        },
+        {
+          "memberIds": [
+            "4e4f57ee-4a75-4711-942e-579b6d57a8b7",
+            "95305653-be94-400f-952d-ff8c2ada4236"
+          ],
+          "baselineRef": "483bb7a8-b31c-456a-ab0c-53a64116764f",
+          "normalizationVersion": 1
+        }
+      ]
+    },
+    {
+      "id": "755dc2d3-a7f1-47c6-9bdc-0f88a3fb8db8",
+      "variant": "cn",
+      "createdAt": 1796253773523,
+      "members": [
+        {
+          "memberId": "e48cfee7-abd0-4b80-842e-3d176a3eb718",
+          "accountId": "acc-uid-a",
+          "uid": "uid-a",
+          "sessionId": "s2",
+          "variant": "cn",
+          "state": "active",
+          "linkedAt": 1796253773523,
+          "lastSyncedAt": null
+        },
+        {
+          "memberId": "0823babe-7edd-4c14-a5a7-b95c3ed78abf",
+          "accountId": "acc-uid-c",
+          "uid": "uid-c",
+          "sessionId": "702daef9-671d-4b24-ac6c-a2d08055118c",
+          "variant": "cn",
+          "state": "active",
+          "linkedAt": 1796253773523,
+          "lastSyncedAt": 1796253775837
+        }
+      ],
+      "pairBases": [
+        {
+          "memberIds": [
+            "0823babe-7edd-4c14-a5a7-b95c3ed78abf",
+            "e48cfee7-abd0-4b80-842e-3d176a3eb718"
+          ],
+          "baselineRef": "38530c2e-1d54-45e5-8dfa-1e92bc9cd340",
+          "normalizationVersion": 1
+        }
+      ]
+    }
+  ]
+}

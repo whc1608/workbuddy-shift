@@ -19,6 +19,26 @@ use crate::modules::automation_sync;
 /// `copy_session_ids` 非空时按路径 B 复制勾选会话（新 id，云端可同步）；
 /// `sync_selections` 非空时把来源账号的新增内容同步到目标账号的关联会话（保留目标
 /// sessionId、标题与自定义标题）。两者共用同一把档位操作锁，顺序执行、不重复写入。
+///
+/// `archive_claimed` 是 issue #61 方案 2 的**可选**开关（DTO 字段同名 `archiveClaimed`）：
+/// 勾选后，仅对「获授权 + 确为本次新认领」的会话对（复制时把目标账号里内容相同的既有
+/// 会话认领进组的那一批）补齐归档状态。取 `Option<bool>` 而不是 `bool` 是为了让
+/// **存量调用不带该字段时逐字保持原语义**（`None` → `false` = 不归档、不生成凭据、
+/// 不写目标库），旧宿主与旧前端因此不需要同步升级。
+///
+/// # 为什么这里允许 `too_many_arguments`（AGENTS 第 9 节四项）
+///
+/// 1. **理由**：这 7 个参数都是「一次切换请求」的显式输入（进度回调、账号 id、restart、
+///    share_sessions、复制选择、同步选择、补归档开关），彼此没有可省略的默认组合；
+///    打包成结构体只会让两个宿主（Tauri command 与 axum DTO）各多一层「请求体 → 结构体」
+///    的映射，而这两个宿主本来就按字段逐项透传。
+/// 2. **影响**：仅限本 crate 内的调用点（两个宿主 + 本模块测试）。没有序列化格式、没有
+///    持久化字段、没有外部 ABI；加错参数会立刻是编译错误，不会静默漂移。
+/// 3. **后续计划**：参数继续增长（例如再加批量选项）时，改为 `SwitchRequest` 结构体，
+///    两个宿主按字段填充，本函数只收一份。
+/// 4. **登记位置**：本注释；`docs/ARCHITECTURE.md` 的切换流程小节无需新增条目
+///    （不是跨模块契约）。
+#[allow(clippy::too_many_arguments)]
 pub fn switch_account(
     progress_fn: Option<&ProgressFn>,
     account_id: &str,
@@ -26,7 +46,10 @@ pub fn switch_account(
     share_sessions: bool,
     copy_session_ids: &[String],
     sync_selections: &[SyncSelection],
+    archive_claimed: Option<bool>,
 ) -> Result<Value, String> {
+    // 缺省即关闭：既有偏好只决定前端预勾选状态，绝不在这里替用户打开。
+    let archive_claimed = archive_claimed.unwrap_or(false);
     let progress = |message: &str| {
         eprintln!("[switch] progress: {message}");
         if let Some(p) = progress_fn {
@@ -47,6 +70,7 @@ pub fn switch_account(
     let mut copy_report: Option<Value> = None;
     let mut session_report: Option<Value> = None;
     let mut sync_report: Option<Value> = None;
+    let mut archive_report: Option<Value> = None;
     let mut recovery_report: Option<Value> = None;
     if restart {
         progress("正在关闭 WorkBuddy…");
@@ -73,7 +97,11 @@ pub fn switch_account(
         }
         // 本次是否请求了会话写入；同时记下写入前已存在的未完成记录，供写入后比对。
         let ops_paths = SessionPaths::for_variant(variant);
-        let attempts_session_writes = !copy_session_ids.is_empty() || !sync_selections.is_empty();
+        let attempts_session_writes = !copy_session_ids.is_empty()
+            || !sync_selections.is_empty()
+            // 补齐归档也是会话写入：它可能留下未完成操作，必须走同一道「不带着不一致的
+            // 会话内容写认证并启动 App」的检查。
+            || archive_claimed;
         let pending_before = if attempts_session_writes {
             pending_operation_ids(&ops_paths, variant)
         } else {
@@ -128,6 +156,39 @@ pub fn switch_account(
             // 旧的「全体转移」兼容路径（默认关闭），Rust 版暂未实现
             session_report = Some(json!({"error": "share_sessions 兼容路径暂未在 Rust 版实现"}));
         }
+        if archive_claimed {
+            // 认领后补齐归档（issue #61 方案 2）。时机是硬约束：
+            //   - 复制**已经返回**（上面那次调用内部的档位锁已释放），本步自己再取一次锁；
+            //   - 仍在写回认证与启动 App 之前——登录态还是来源账号，补齐归档按它的身份读源行。
+            // 只处理「获授权 + 确为本次新认领」的会话对；原本已关联的组不在此列。
+            progress("正在补齐新认领会话的归档状态…");
+            let claims = copy_report
+                .as_ref()
+                .map(session::claimed_pairs_from_report)
+                .unwrap_or_default();
+            archive_report = Some(match session::archive_claimed_sessions(&acc, &claims) {
+                Ok(report) => report,
+                // 锁失败与复制/同步同口径：此时可能另有会话写入正在进行，不能当作普通失败
+                // 继续写认证并启动 App。
+                Err(error)
+                    if error.starts_with(LOCK_BUSY_MESSAGE_PREFIX)
+                        || error.starts_with(LOCK_UNAVAILABLE_MESSAGE_PREFIX) =>
+                {
+                    return Err(format!(
+                        "无法独占会话操作（{error}），已暂停切换与启动 WorkBuddy；请稍后重试"
+                    ));
+                }
+                // 其它失败不阻断切换（归档是补齐动作）：契约与成功路径同形，错误挂在 errors 里。
+                Err(error) => json!({
+                    "attempted": 0,
+                    "archived": [],
+                    "pending": [],
+                    "skipped": [],
+                    "errors": [{ "error": error }],
+                    "temporaryFiles": [],
+                }),
+            });
+        }
         // 本次复制/同步新留下的未完成操作：不带着不一致的会话内容写认证并启动 App
         // （design §5 / R5）。未完成写入也不在这里被报告成成功——错误已在各自报告里，
         // 这里只决定「暂停」。未开始写入的失败（预览过期、源会话被删等）不产生操作记录，
@@ -147,12 +208,14 @@ pub fn switch_account(
     } else {
         // restart=false 表示本次不做任何会话写入；携带写入意图时显式拒绝该会话操作，
         // 不能静默丢弃（design §4.1）。
-        let (copy, sync) = reject_session_writes_without_restart(
+        let (copy, sync, archive) = reject_session_writes_without_restart(
             !copy_session_ids.is_empty(),
             !sync_selections.is_empty(),
+            archive_claimed,
         );
         copy_report = copy;
         sync_report = sync;
+        archive_report = archive;
     }
     // 界面设置跨账号同步：必须在关闭客户端之后、写入认证之前完成——此时源账号仍是
     // 「当前登录」，目标账号的 preferences 还没有被客户端重写；restart=false 时只回报跳过。
@@ -213,6 +276,11 @@ pub fn switch_account(
     }
     if let Some(s) = sync_report {
         result["sessionSync"] = s;
+    }
+    // 归档补齐回执（issue #61）：只在本次勾选时才出现，形状恒定为
+    // `{attempted, archived, pending, skipped, errors}`，前端据此分别计数。
+    if let Some(a) = archive_report {
+        result["sessionArchive"] = a;
     }
     if let Some(r) = recovery_report {
         result["sessionRecovery"] = r;

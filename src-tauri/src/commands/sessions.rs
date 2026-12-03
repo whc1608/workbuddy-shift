@@ -35,6 +35,9 @@ pub fn list_account_sessions(account_id: String, client: Option<String>) -> Resu
 }
 
 /// POST /api/sessions/copy —— 把勾选会话复制到指定账号（路径 B）。
+///
+/// `migrateSessionIds` 是**用户显式勾选**的迁移项（issue #59）：命中的会话改归属、
+/// 保留原 id，源账号不再显示；缺省为空时行为与改造前逐字一致（全部按复制处理）。
 #[tauri::command(rename_all = "camelCase")]
 pub async fn copy_sessions(
     target_account_id: String,
@@ -42,6 +45,7 @@ pub async fn copy_sessions(
     ignore_aux_data: Option<bool>,
     copy_memory: Option<bool>,
     drop_damaged_lines: Option<bool>,
+    migrate_session_ids: Option<Vec<String>>,
 ) -> Result<Value, String> {
     if target_account_id.trim().is_empty() {
         return Err("缺少 targetAccountId".to_string());
@@ -53,7 +57,7 @@ pub async fn copy_sessions(
         let target = account::find_account(&target_account_id).ok_or("目标账号不存在")?;
         // 档位取目标账号自身（copy_sessions_for_switch 内部判定）。
         // `copy_memory` 缺省 false：未勾选「同时复制工作记忆」时完全不读源 `MEMORY.md`。
-        session::copy_sessions_for_switch_opts(
+        session::copy_sessions_for_switch_opts_with_migrate(
             &target,
             &session_ids,
             session::CopyOptions::new(
@@ -62,6 +66,8 @@ pub async fn copy_sessions(
             )
             // 缺省 false：中间坏行照旧 fail-closed，只有「跳过并继续」的确认路径传 true。
             .with_drop_damaged_lines(drop_damaged_lines.unwrap_or(false)),
+            // 缺省为空：未勾选迁移时全部按复制处理。
+            &migrate_session_ids.unwrap_or_default(),
         )
     })
     .await
@@ -80,6 +86,7 @@ pub async fn copy_sessions_cross(
     ignore_aux_data: Option<bool>,
     copy_memory: Option<bool>,
     drop_damaged_lines: Option<bool>,
+    migrate_session_ids: Option<Vec<String>>,
 ) -> Result<Value, String> {
     if source_account_id.trim().is_empty() {
         return Err("缺少 sourceAccountId".to_string());
@@ -93,7 +100,7 @@ pub async fn copy_sessions_cross(
     tauri::async_runtime::spawn_blocking(move || {
         let source = account::find_account(&source_account_id).ok_or("源账号不存在")?;
         let target = account::find_account(&target_account_id).ok_or("目标账号不存在")?;
-        session::copy_sessions_cross_opts(
+        session::copy_sessions_cross_opts_with_migrate(
             &source,
             &target,
             &session_ids,
@@ -103,7 +110,43 @@ pub async fn copy_sessions_cross(
             )
             // 与同档命令同口径：默认拒绝，只有确认后才丢坏行。
             .with_drop_damaged_lines(drop_damaged_lines.unwrap_or(false)),
+            &migrate_session_ids.unwrap_or_default(),
         )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// POST /api/sessions/copy-preview —— 预览勾选会话「会复用还是新增」以及能否迁移（只读）。
+///
+/// `sourceAccountId` 缺省表示来源是当前登录账号（与 `copy_sessions` 的档位约定一致）；
+/// 显式给出时按跨档入口处理（与会话管理页一致）。返回值只读，不含任何写入。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn preview_session_copy(
+    source_account_id: Option<String>,
+    target_account_id: String,
+    session_ids: Vec<String>,
+) -> Result<Value, String> {
+    if target_account_id.trim().is_empty() {
+        return Err("缺少 targetAccountId".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let target = account::find_account(&target_account_id).ok_or("目标账号不存在")?;
+        match source_account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            Some(source_id) => {
+                let source = account::find_account(source_id).ok_or("源账号不存在")?;
+                session::session_copy_preview_cross(&source, &target, &session_ids)
+            }
+            None => {
+                // 同档：来源取该档位登录态（`variant` 取目标账号自身档位）。
+                let variant = account::variant_of(&target);
+                session::session_copy_preview(variant, &target, &session_ids)
+            }
+        }
     })
     .await
     .map_err(|e| e.to_string())?

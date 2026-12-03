@@ -470,6 +470,7 @@
         let response = crate::modules::config::sanitize_error_payload(
             400,
             json!({"code": 400, "message": "积分包已过期，请重新购买"}),
+            None,
         );
         let result = legacy_credit_result(&account, &response, 1_700_000_000_000i64);
         assert_eq!(result["ok"], false);

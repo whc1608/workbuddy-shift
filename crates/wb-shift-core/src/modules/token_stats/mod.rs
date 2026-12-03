@@ -227,8 +227,15 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
     // R6-07：归属索引每轮**只读一次**，两个 WorkBuddy 来源与三个 IDE 来源共用同一份。
     // 升级后第一次统计顺带做一次性回填（无 UI 入口、写 `backfilledAt` 后不再重复）。
     let store_root = usage_origin::store_root_at(home);
-    backfill_once_at(&store_root);
-    let mut attribution = Attribution::new(OriginIndex::load_at(&store_root));
+    let mut origin = OriginIndex::load_at(&store_root);
+    if origin.backfilled_at().is_none() {
+        // 回填成功后重新读一次（回填会把新条目与 `backfilledAt` 一起原子落盘）。
+        // 失败/无数据可回填时保持已读到的那份，统计照常进行。
+        if usage_origin::backfill_at(&store_root).is_some() {
+            origin = OriginIndex::load_at(&store_root);
+        }
+    }
+    let mut attribution = Attribution::new(origin);
 
     // R9-01：历史库写手。打不开就整体降级（本次不记录、不合并），实时统计照常返回。
     let mut history = history::Recorder::open_at(home, generated_at);
@@ -371,11 +378,6 @@ fn collect_statistics(home: &Path, days: Option<i64>) -> Value {
         "rangeDays": range_days,
         "sources": [workbuddy, workbuddy_ai, cli, vscode_ext, jetbrains, codebuddy_ide],
     })
-}
-
-/// 一次性回填的包一层：失败/已回填都不影响统计（`backfill_at` 内部只记日志）。
-fn backfill_once_at(store_root: &Path) {
-    let _ = usage_origin::backfill_at(store_root);
 }
 
 /// 登记「该 IDE 客户端的来源根存在」：GC 只回收登记过的命名空间（见

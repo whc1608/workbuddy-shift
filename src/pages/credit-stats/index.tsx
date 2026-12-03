@@ -83,7 +83,6 @@ import {
   resolveAccountVariant,
   statsVariantViewLabel,
   topAccountShare,
-  type CreditClientKey,
   type StatsVariantView,
 } from "./data";
 import {
@@ -97,6 +96,13 @@ import { useProgressiveRefresh } from "./progressive-refresh";
 import { buildCreditStatsCsv, creditStatsFileName } from "./export";
 import { buildCreditStatsXlsx, creditStatsXlsxFileName } from "./export-xlsx";
 import { StatMetric, TrendChart } from "./trend-chart";
+import { resolveUpdatedAt } from "./updated-at";
+import {
+  CLIENT_VIEW_PREFERENCE,
+  parseSectionList,
+  resolveClientView,
+  sanitizeSectionList,
+} from "./view-preferences";
 
 /** 毫秒展示：未完成显示「…」，避免把 0 当成「瞬间完成」。 */
 function formatMs(value: number | null): string {
@@ -112,40 +118,16 @@ function rangeFileLabel(range: StatsRangeKey): string {
 }
 
 /**
- * 页面头部「当前数据更新于」的时间戳。
- *
- * 三个来源都要看，取**最新**的那个，而不是只认官方采集时刻：
- *
- * - `officialUsage.collectedAt`：官方用量接口的采集时刻；
- * - `stats.generatedAt`：本次统计投影的时刻（官方不可用时它就是唯一依据）；
- * - `creditUpdatedAtMap`：账号页「刷新」写下的时刻（卡片右下「19:18 更新」用的就是它）。
- *
- * 只认前两个会出现「账号页刚刷新完、切到积分页仍显示几十分钟前」的割裂——
- * 2026-12-02 实证：账号页 19:18 刷新，积分页却仍显示 18:51。数据其实是同一份
- * （`creditMap` 两边共用），只是时间戳没合并。
- */
-export function mergedUpdatedAt(
-  officialCollectedAt: number | null | undefined,
-  generatedAt: number | null | undefined,
-  creditUpdatedAtMap: Record<string, number>,
-): number | null {
-  let latest: number | null = null;
-  const consider = (value: number | null | undefined): void => {
-    if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return;
-    if (latest === null || value > latest) latest = value;
-  };
-  consider(officialCollectedAt);
-  consider(generatedAt);
-  for (const value of Object.values(creditUpdatedAtMap)) consider(value);
-  return latest;
-}
-
-/**
- * 档位与客户端筛选：记住上次看的维度（与统计范围同一套 localStorage 偏好）。
+ * 档位筛选：记住上次看的维度（与统计范围同一套 localStorage 偏好）。
  *
  * 只持久化「看的角度」；取数窗口 `dataRange` 由范围偏好派生，不单独存。
  * `parse` 严格校验取值：旧版本存过的键名可能已改名，认不出就回默认，而不是带着
  * 非法值渲染出一个没有任何选中项的工具栏。
+ *
+ * 客户端筛选的偏好与「当前可用值」的派生都搬到了 `./view-preferences`（纯逻辑，
+ * 可单测）：那里要守住「只有用户主动选择才写存储」这条线，混在页面里没法测。
+ * 头部「当前数据更新于」的三级口径同样抽到了 `./updated-at`（纯函数，可单测）：
+ * 页面只负责把三个来源喂进去，不在 JSX 里拼时间语义。
  */
 const VARIANT_VIEW_PREFERENCE: PersistedPreferenceOptions<StatsVariantView> = {
   key: "workbuddy-shift.credit-stats.variant",
@@ -154,15 +136,6 @@ const VARIANT_VIEW_PREFERENCE: PersistedPreferenceOptions<StatsVariantView> = {
     VARIANT_VIEW_OPTIONS.some((option) => option.key === raw) ? (raw as StatsVariantView) : null,
   serialize: (value) => value,
   eventName: "workbuddy-shift:credit-stats-variant-changed",
-};
-
-const CLIENT_VIEW_PREFERENCE: PersistedPreferenceOptions<CreditClientKey> = {
-  key: "workbuddy-shift.credit-stats.client",
-  fallback: "all",
-  parse: (raw) =>
-    Object.prototype.hasOwnProperty.call(CLIENT_VIEW_LABELS, raw) ? (raw as CreditClientKey) : null,
-  serialize: (value) => value,
-  eventName: "workbuddy-shift:credit-stats-client-changed",
 };
 
 /**
@@ -174,6 +147,10 @@ const CLIENT_VIEW_PREFERENCE: PersistedPreferenceOptions<CreditClientKey> = {
  * 存的是数组的顺序即展开顺序，值域只认三个已知 key：旧版本留下的已删区块
  * （或手写进去的垃圾值）在 `parse` 里被丢掉，否则解锁的 `Accordion` 会因为
  * 找不到对应 item 而少渲染一块。
+ *
+ * **空数组 `[]` 是「用户主动收起了全部」，不是「没有偏好」**：`parse` 必须把它
+ * 原样返回（只在 JSON 损坏 / 顶层不是数组时才返回 `null` 触发默认全展开），
+ * 否则「收起全部」下次进页会被错误地全展开。
  */
 const ACCORDION_SECTIONS = ["account-usage", "models", "resources"] as const;
 type AccordionSection = (typeof ACCORDION_SECTIONS)[number];
@@ -181,19 +158,7 @@ type AccordionSection = (typeof ACCORDION_SECTIONS)[number];
 const ACCORDION_PREFERENCE: PersistedPreferenceOptions<AccordionSection[]> = {
   key: "workbuddy-shift.credit-stats.sections",
   fallback: [...ACCORDION_SECTIONS],
-  parse: (raw) => {
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return null;
-      const known = parsed.filter((value): value is AccordionSection =>
-        ACCORDION_SECTIONS.includes(value as AccordionSection),
-      );
-      // 去重：同一个 section 出现两次会让 Radix 同时展开两份内容。
-      return [...new Set(known)];
-    } catch {
-      return null;
-    }
-  },
+  parse: (raw) => parseSectionList(raw, ACCORDION_SECTIONS),
   serialize: (value) => JSON.stringify(value),
   eventName: "workbuddy-shift:credit-stats-sections-changed",
 };
@@ -240,8 +205,14 @@ export default function CreditStatsPage() {
   /** 「重新登录」复用现有的 OAuth 登录弹窗（不新造流程）。 */
   const [oauthOpen, setOauthOpen] = useState(false);
   const [viewVariant, setViewVariant] = usePersistedPreferenceState(VARIANT_VIEW_PREFERENCE);
-  /** 客户端筛选（与档位正交）：只在明细上做，选具体值时四卡改「据明细汇总」。 */
-  const [clientView, setClientView] = usePersistedPreferenceState(CLIENT_VIEW_PREFERENCE);
+  /**
+   * 客户端筛选（与档位正交）：只在明细上做，选具体值时四卡改「据明细汇总」。
+   *
+   * 这里存的**只有用户主动点过的选择**；这一屏实际用哪个值由下面的
+   * `resolveClientView` 派生（含「偏好里的值暂时不可用」的降级展示）。
+   */
+  const [clientViewPreference, setClientViewPreference] =
+    usePersistedPreferenceState(CLIENT_VIEW_PREFERENCE);
   /** 从属折叠区的展开状态；首次全展开，之后按用户的开合恢复。 */
   const [openSections, setOpenSections] = usePersistedPreferenceState(ACCORDION_PREFERENCE);
   /** 显式关闭快照：只有用户在设置页关掉的客户端才从「客户端」筛选里移除。 */
@@ -493,11 +464,25 @@ export default function CreditStatsPage() {
     () => filterClientOptionsByTools(dataRange === "all" ? ledgerClientViewOptions(stats?.ledger) : clientViewOptions(stats?.officialUsage?.requests), disables),
     [dataRange, stats, disables],
   );
-  useEffect(() => {
-    // 明细里没有该客户端（换账号、后端换了明细范围）→ 回到「全部」，不留一个空筛选项。
-    if (clientView === "all") return;
-    if (!clientOptions.some((option) => option.key === clientView)) setClientView("all");
-  }, [clientOptions, clientView, setClientView]);
+  /**
+   * 「用户选了什么」与「这一屏能展示什么」分开（T6.1）：
+   *
+   * `clientViewPreference` 只在用户点菜单时被写入（唯一写入口是 `ClientFilterMenu`
+   * 的 `onChange`）；下面这行只是**算展示值**。改造前这里是个 effect：选项为空
+   * （首帧 / 数据暂缺）时把 `clientView` 归一成 `"all"` 并落盘，于是冷启动、数据延迟、
+   * 切窗口都会把用户上次选的客户端覆盖成「全部客户端」——「记住上次选择」静默失效。
+   *
+   * 现在不可用时只降级展示（并给一句说明），偏好原样保留，数据回来自动恢复。
+   */
+  const clientViewResolution = useMemo(
+    () => resolveClientView(clientViewPreference, clientOptions),
+    [clientViewPreference, clientOptions],
+  );
+  const clientView = clientViewResolution.value;
+  /** 偏好里的客户端暂时不在选项里：菜单里补一句，避免「我明明选过」却看到「全部」。 */
+  const clientViewUnavailableNote = clientViewResolution.unavailable
+    ? `明细里暂时没有 ${CLIENT_VIEW_LABELS[clientViewResolution.unavailable]} 的数据，先按「全部客户端」展示；你的选择已保留`
+    : null;
   const clientDetail = useMemo(() => {
     if (clientView === "all" || !filteredOfficial) return null;
     return filterOfficialByClient(filteredOfficial, clientView, variantAccountIds);
@@ -631,6 +616,15 @@ export default function CreditStatsPage() {
   const monthNote = monthSliceNote(range, supports90d);
   const variantEmpty =
     viewVariant !== "all" && variantAccountIds !== null && variantAccountIds.size === 0;
+  /**
+   * 头部「当前数据更新于」：口径见 `./updated-at`（官方采集 / 账号余额成功采集取较晚者，
+   * 两者都缺才回退投影时刻）。这里只做接线，不在 JSX 里拼优先级。
+   */
+  const updatedAt = resolveUpdatedAt({
+    officialCollectedAt: official?.collectedAt,
+    accountCreditUpdatedAt: creditUpdatedAtMap,
+    generatedAt: stats?.generatedAt,
+  });
 
   const coverageHint = consumption?.absenceReason ?? null;
   const officialRangeText = official ? `${official.rangeStart} ~ ${official.rangeEnd}` : "";
@@ -672,9 +666,7 @@ export default function CreditStatsPage() {
           <h1 className="text-[28px] font-semibold tracking-tight">积分统计</h1>
           <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
             当前数据更新于{" "}
-            {formatDateTime(
-              mergedUpdatedAt(official?.collectedAt, stats?.generatedAt, creditUpdatedAtMap) ?? undefined,
-            )}
+            {formatDateTime(updatedAt ?? undefined)}
           </p>
           <p className="mt-1 max-w-2xl text-[11px] leading-5 text-muted-foreground">
             积分按账号汇总（国内版与国际版分开计算）；「客户端」筛选在官方明细上做，
@@ -745,8 +737,9 @@ export default function CreditStatsPage() {
           <ClientFilterMenu
             options={clientOptions}
             value={clientView}
-            onChange={setClientView}
+            onChange={setClientViewPreference}
             counts={stats?.officialUsage?.requests.length ?? 0}
+            unavailableNote={clientViewUnavailableNote}
           />
           <ExportMenu
             disabled={!stats}
@@ -969,11 +962,7 @@ export default function CreditStatsPage() {
               <Accordion
                 type="multiple"
                 value={openSections}
-                onValueChange={(next) =>
-                  setOpenSections(next.filter((value): value is AccordionSection =>
-                    ACCORDION_SECTIONS.includes(value as AccordionSection),
-                  ))
-                }
+                onValueChange={(next) => setOpenSections(sanitizeSectionList(next, ACCORDION_SECTIONS))}
                 className="min-w-0"
               >
                 <AccordionItem value="account-usage" className="min-w-0 border-t border-border/60">

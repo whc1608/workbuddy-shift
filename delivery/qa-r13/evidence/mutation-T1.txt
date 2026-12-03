@@ -1,0 +1,43 @@
+
+[1m[30m[46m RUN [49m[39m[22m [36mv5.1.0 [39m[90mD:/wb-shift-r13/p5-qa[39m
+
+ [31m❯[39m src/pages/settings/settings-toc-render.test.ts [2m([22m[2m9 tests[22m[2m | [22m[31m1 failed[39m[2m)[22m[32m 83[2mms[22m[39m
+   [31m❯[39m SettingsToc 目录项渲染 [2m(4)[22m
+     [32m✓[39m 目录恰好 14 项，每项文字非空，且与顶层节标题逐一对齐[32m 34[2mms[22m[39m
+[31m     [31m×[31m 空标题与纯空白标题的节都不出现在 <nav> 里[39m[32m 15[2mms[22m[39m
+     [32m✓[39m 目录项是原生 button[type=button]，且只有当前项带 aria-current[32m 3[2mms[22m[39m
+     [32m✓[39m 按分组渲染：组标题顺序与正文分组一致，空组不渲染[32m 7[2mms[22m[39m
+   [32m✓[39m SettingsToc 深链高亮（段锚点投影到顶层节） [2m(5)[22m
+     [32m✓[39m 段锚点 #settings-error-log 高亮所属顶层节「日志与历史」，且只有一项高亮[32m 5[2mms[22m[39m
+     [32m✓[39m 段锚点 #settings-credential 高亮「凭据与权限」[32m 4[2mms[22m[39m
+     [32m✓[39m 顶层节锚点仍高亮它自己[32m 4[2mms[22m[39m
+     [32m✓[39m 未知锚点与 HashRouter 路由 hash 都回落到第一节[32m 5[2mms[22m[39m
+     [32m✓[39m 没有 window（SSR / 无 hash）时回落到第一节[32m 2[2mms[22m[39m
+
+[31m⎯⎯⎯⎯⎯⎯⎯[39m[1m[41m Failed Tests 1 [49m[22m[31m⎯⎯⎯⎯⎯⎯⎯[39m
+
+[41m[1m FAIL [22m[49m src/pages/settings/settings-toc-render.test.ts[2m > [22mSettingsToc 目录项渲染[2m > [22m空标题与纯空白标题的节都不出现在 <nav> 里
+[31m[1mAssertionError[22m: expected [ '外观与交互', '', '', '支持工具', …(13) ] to have a length of 14 but got 17[39m
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[32m- 14[39m
+[31m+ 17[39m
+
+[36m [2m❯[22m src/pages/settings/settings-toc-render.test.ts:[2m117:19[22m[39m
+    [90m115|[39m
+    [90m116|[39m     [90m// 数量仍是 14：两个坏节与那个坏组都被过滤掉了。[39m
+    [90m117|[39m     [34mexpect[39m(texts)[33m.[39m[34mtoHaveLength[39m([34m14[39m)[33m;[39m
+    [90m   |[39m                   [31m^[39m
+    [90m118|[39m     [90m// 没有任何一项是空文字或纯空白。[39m
+    [90m119|[39m     [35mfor[39m ([35mconst[39m text [35mof[39m texts) [34mexpect[39m(text[33m.[39m[34mtrim[39m())[33m.[39mnot[33m.[39m[34mtoBe[39m([32m""[39m)[33m;[39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯[22m[39m
+
+
+[2m Test Files [22m [1m[31m1 failed[39m[22m[90m (1)[39m
+[2m      Tests [22m [1m[31m1 failed[39m[22m[2m | [22m[1m[32m8 passed[39m[22m[90m (9)[39m
+[2m   Start at [22m 06:59:00
+[2m   Duration [22m 873ms[2m (transform 46%, import 36%, tests 16%, worker 2%)[22m
+

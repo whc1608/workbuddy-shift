@@ -64,6 +64,13 @@ export function useAccountsPage() {
     refreshCredits,
   } = useAccountsStore();
   const [oauthOpen, setOauthOpen] = useState(false);
+  /**
+   * 「重新登录」弹窗的目标账号（R13 T1.4；null=关闭）。
+   *
+   * 与 `oauthOpen`（添加账号）是两个独立弹窗实例：两者共用 `OAuthLoginDialog` 组件，
+   * 差别只在是否带 `reloginAccountId` —— 重登把凭据写回这条记录，添加则按 uid 合并。
+   */
+  const [reloginTarget, setReloginTarget] = useState<AccountMeta | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [switchAccount, setSwitchAccount] = useState<AccountMeta | null>(null);
@@ -473,6 +480,8 @@ export function useAccountsPage() {
     // 弹窗开关
     oauthOpen,
     setOauthOpen,
+    reloginTarget,
+    setReloginTarget,
     exportOpen,
     setExportOpen,
     importOpen,

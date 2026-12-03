@@ -28,7 +28,6 @@
 //! 仍是 epoch 毫秒，不动契约。
 
 pub mod facts;
-#[allow(clippy::module_inception)]
 mod redact;
 mod report;
 

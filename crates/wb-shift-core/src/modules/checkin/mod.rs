@@ -33,7 +33,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::modules::account::{
-    account_display_name, build_auth_headers, load_accounts, variant_of,
+    account_display_name, build_auth_headers, has_any_credential, load_accounts, variant_of,
 };
 use crate::modules::config::{
     add_checkin_log, http_request, is_route_missing, load_checkin_config, load_checkin_logs,
@@ -66,4 +66,5 @@ mod tests {
     include!("tests/status.rs");
     include!("tests/window.rs");
     include!("tests/cycle.rs");
+    include!("tests/missing_credentials.rs");
 }

@@ -423,3 +423,12 @@ include!("memory.rs");
 
 // R11-B：`projects/` 正文路径索引（单次扫描 vs 逐成员定位的口径一致）。
 include!("query_index.rs");
+
+// issue #61 方案 2：认领后补齐归档（只对本次新认领、且本次勾选的会话对生效）。
+include!("claim_archive.rs");
+
+// issue #59：复制/迁移预览的四态判定 + 用户主动迁移（默认关闭）。
+include!("copy_preview_migrate.rs");
+
+// `sessions.status` 的大小写/首尾空格不敏感比较（真实库列默认值是 `'Completed'`）。
+include!("status_case.rs");

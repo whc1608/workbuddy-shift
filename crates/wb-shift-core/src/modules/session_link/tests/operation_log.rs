@@ -110,6 +110,67 @@ fn prune_operations_skips_when_lifecycle_scan_is_incomplete() {
         .exists());
 }
 
+/// 报告口径的两个访问器：`blocking_issues()` 只挑 `!retryable`（必须人工处理），
+/// `retryable_issues()` 只挑 `retryable`（下次自动重试），互不代替。
+#[test]
+fn recovery_report_accessors_split_retryable_from_blocking() {
+    let issue = |id: &str, retryable: bool| RecoveryIssue {
+        operation_id: id.to_string(),
+        reason: format!("{id} 的原因"),
+        retryable,
+    };
+    let report = RecoveryReport {
+        needs_recovery: vec![
+            issue("blocking-1", false),
+            issue("retryable-1", true),
+            issue("blocking-2", false),
+        ],
+        ..RecoveryReport::default()
+    };
+
+    let blocking: Vec<&str> = report
+        .blocking_issues()
+        .iter()
+        .map(|issue| issue.operation_id.as_str())
+        .collect();
+    assert_eq!(blocking, vec!["blocking-1", "blocking-2"]);
+    let retryable: Vec<&str> = report
+        .retryable_issues()
+        .iter()
+        .map(|issue| issue.operation_id.as_str())
+        .collect();
+    assert_eq!(retryable, vec!["retryable-1"]);
+    // 两类项互不重叠且覆盖全部：报告口径不会漏掉任何一条异常项。
+    assert_eq!(
+        report.blocking_issues().len() + report.retryable_issues().len(),
+        report.needs_recovery.len()
+    );
+    // `is_clean()` 保持「有没有任何异常项」的严格口径（复制准入用），不跟着报告口径变。
+    assert!(!report.is_clean());
+}
+
+/// 空报告两个访问器都为空；只有可重试项时报告口径「干净」但准入口径仍不干净。
+#[test]
+fn recovery_report_accessors_are_empty_for_empty_report() {
+    let empty = RecoveryReport::default();
+    assert!(empty.blocking_issues().is_empty());
+    assert!(empty.retryable_issues().is_empty());
+    assert!(empty.is_clean());
+
+    let retryable_only = RecoveryReport {
+        needs_recovery: vec![RecoveryIssue {
+            operation_id: "op-1".to_string(),
+            reason: "映射库暂时不可用".to_string(),
+            retryable: true,
+        }],
+        ..RecoveryReport::default()
+    };
+    assert!(retryable_only.blocking_issues().is_empty());
+    assert_eq!(retryable_only.retryable_issues().len(), 1);
+    // 可重试项同样说明现场没收敛：复制准入仍必须拦住。
+    assert!(!retryable_only.is_clean());
+}
+
 /// 锁失败文案前缀常量与 [`LockError::message`] 的输出一致：宿主据此判断锁失败，
 /// 不再嗅探整句错误文案。
 #[test]

@@ -244,9 +244,13 @@ pub(crate) fn matches_account(account: &Value, account_id: &str) -> bool {
 /// 账号列表条目：白名单字段，绝不含 token / refresh_token / auth_raw。
 ///
 /// `cli_current` 是 CodeBuddy CLI 的当前账号 id（**不是** GUI 当前账号）。
+///
+/// `refreshFailureReason`（R13 T1.4）是**可选**键：只在账号库里有 `refresh_failed_reason`
+/// 时出现，与桌面端 `account_meta` 同口径（键缺省 = 一切正常）。CLI 用户排查「这号为什么
+/// 不刷新」时，原因就写在列表里，不必去翻诊断包；旧消费方读到未知键会忽略。
 pub(crate) fn account_entry(account: &Value, cli_current: Option<&str>) -> Value {
     let meta = account::account_meta(account);
-    json!({
+    let mut entry = json!({
         "id": meta.get("id").cloned().unwrap_or(Value::Null),
         "uid": meta.get("uid").cloned().unwrap_or(Value::Null),
         "name": account::account_display_name(account),
@@ -255,7 +259,11 @@ pub(crate) fn account_entry(account: &Value, cli_current: Option<&str>) -> Value
         "needsRelogin": meta.get("needsRelogin").cloned().unwrap_or(Value::Bool(false)),
         "expiresAt": meta.get("expiresAt").cloned().unwrap_or(Value::Null),
         "refreshExpiresAt": meta.get("refreshExpiresAt").cloned().unwrap_or(Value::Null),
-    })
+    });
+    if let Some(reason) = meta.get("refreshFailureReason") {
+        entry["refreshFailureReason"] = reason.clone();
+    }
+    entry
 }
 
 /// CodeBuddy CLI 当前账号 id（读 core 的脱敏 status，不碰 token）。

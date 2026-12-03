@@ -156,6 +156,19 @@ impl WbVariant {
         }
     }
 
+    /// 面向用户的档位中文标签（错误文案 / 提示语**唯一**来源）。
+    ///
+    /// 与 [`Self::as_str`] 的分工：`as_str` 是持久化与接口取值（`cn` / `ai`，稳定契约），
+    /// 这个是给人看的话。两个宿主与 core 的错误文案都必须用它——各处各写一份 match
+    /// 迟早会出现同一句话在 Tauri 与 WebUI 里叫法不同（历史上 `oauth` 与 `relogin`
+    /// 就各有一份，走查时才收敛到这里）。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cn => "国内版",
+            Self::Ai => "国际版",
+        }
+    }
+
     /// 解析档位字符串；未知/空/缺省一律回落国内版（向后兼容）。
     pub fn parse(raw: Option<&str>) -> Self {
         match raw

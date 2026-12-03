@@ -187,8 +187,9 @@ fn newly_unfinished_writes_only_counts_this_switch() {
 /// restart=false 携带同步意图 → 与复制同样显式拒绝，且契约与成功路径同形。
 #[test]
 fn session_writes_without_restart_are_rejected_explicitly() {
-    let (copy, sync) = reject_session_writes_without_restart(false, true);
+    let (copy, sync, archive) = reject_session_writes_without_restart(false, true, false);
     assert!(copy.is_none());
+    assert!(archive.is_none());
     let sync = sync.expect("携带同步意图必须给出拒绝报告");
     assert_eq!(sync["errors"][0]["error"], SYNC_WITHOUT_RESTART_MESSAGE);
     assert!(sync["errors"][0]["error"]
@@ -199,7 +200,7 @@ fn session_writes_without_restart_are_rejected_explicitly() {
     assert!(sync["skipped"].as_array().unwrap().is_empty());
 
     // 两种意图同时存在：各自拒绝，互不吞掉。
-    let (copy, sync) = reject_session_writes_without_restart(true, true);
+    let (copy, sync, _) = reject_session_writes_without_restart(true, true, false);
     assert_eq!(copy.unwrap()["error"], COPY_WITHOUT_RESTART_MESSAGE);
     assert_eq!(
         sync.unwrap()["errors"][0]["error"],
@@ -207,6 +208,28 @@ fn session_writes_without_restart_are_rejected_explicitly() {
     );
 
     // 都没有写入意图：不产生任何报告（保持原有语义）。
-    let (copy, sync) = reject_session_writes_without_restart(false, false);
+    let (copy, sync, archive) = reject_session_writes_without_restart(false, false, false);
+    assert!(copy.is_none() && sync.is_none() && archive.is_none());
+}
+
+/// issue #61：归档补齐同样是会话写入，`restart=false` 时必须显式拒绝而不是静默忽略。
+///
+/// 回执形状与成功路径一致（`attempted` + 四个数组），前端不必为拒绝分支写第二套解析。
+#[test]
+fn claim_archive_without_restart_is_rejected_explicitly() {
+    let (copy, sync, archive) = reject_session_writes_without_restart(false, false, true);
     assert!(copy.is_none() && sync.is_none());
+    let archive = archive.expect("携带补归档意图必须给出拒绝报告");
+    assert_eq!(
+        archive["errors"][0]["error"],
+        ARCHIVE_WITHOUT_RESTART_MESSAGE
+    );
+    assert_eq!(archive["attempted"], 0);
+    for key in ["archived", "pending", "skipped", "temporaryFiles"] {
+        assert_eq!(archive[key], json!([]), "{key} 必须是空数组：{archive}");
+    }
+
+    // 三种意图同时存在：三条拒绝各自独立，互不吞掉。
+    let (copy, sync, archive) = reject_session_writes_without_restart(true, true, true);
+    assert!(copy.is_some() && sync.is_some() && archive.is_some());
 }

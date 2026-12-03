@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use crate::modules::account::{
-    self, account_display_name, build_auth_headers, load_accounts, variant_of,
+    self, account_display_name, build_auth_headers, has_any_credential, load_accounts, variant_of,
 };
 use crate::modules::config::{
     http_request, load_checkin_config, load_travel_cache, load_travel_config, now_ms, now_secs,
@@ -75,4 +75,5 @@ mod tests {
     use super::cycle::*;
     use super::status::*;
     include!("tests/cycle.rs");
+    include!("tests/missing_credentials.rs");
 }

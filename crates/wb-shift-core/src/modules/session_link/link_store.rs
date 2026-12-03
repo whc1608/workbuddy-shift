@@ -6,7 +6,8 @@ mod store;
 
 pub use baseline::{
     inheritable_baseline, load_baseline, load_pair_baseline, load_pair_baseline_cached,
-    save_baseline, BaselineMemo, BaselineRecord, BaselineState, BASELINE_VERSION,
+    safe_baseline_ref, save_baseline, BaselineMemo, BaselineRecord, BaselineState,
+    BASELINE_VERSION,
 };
 pub use sanitize::{audit_links, sanitize_store, LinkAudit};
 pub use store::{

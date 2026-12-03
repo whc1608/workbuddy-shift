@@ -11,6 +11,7 @@ import { AutomationSyncCard } from "./automation-sync-card";
 import { CompanionContent } from "./companion-card";
 import { CredentialContent } from "./credential-card";
 import { DiagnosticsContent } from "./diagnostics-card";
+import { LegacyImportContent } from "./legacy-import-card";
 import { PendingWritesContent } from "./pending-writes-card";
 import { ErrorLogContent } from "./error-log-card";
 import { NotificationHistoryContent } from "./notification-history-card";
@@ -119,6 +120,8 @@ export default function SettingsPage() {
         />
       ),
       "settings-token-history": () => <TokenHistoryCard />,
+      // issue #58：旧版关联的一次性迁移入口（有损分类必须在动手前看清楚）。
+      "settings-legacy-import": () => <LegacyImportContent />,
       "settings-repair": () => (
         <SettingsMergedCard
           id="settings-repair"

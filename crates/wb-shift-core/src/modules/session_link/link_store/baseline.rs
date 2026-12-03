@@ -37,8 +37,34 @@ impl BaselineRecord {
 
 // ---------------------------------------------------------------------------
 
-fn baseline_file(paths: &SessionPaths, baseline_ref: &str) -> PathBuf {
-    paths.baselines_dir().join(format!("{baseline_ref}.json"))
+/// 基线引用允许的最大长度（UUID 是 36；留足余量，同时挡住超长垃圾输入）。
+const BASELINE_REF_MAX_LEN: usize = 128;
+
+/// 校验基线引用能否安全地拼进基线目录。
+///
+/// 引用来自**存储里的字符串**（`PairBase::baseline_ref`），而它可能来自旧版数据导入或
+/// 手工编辑的 JSON：`"../../accounts"` 这类值一旦直接 `join`，读写都会落到基线目录之外。
+/// 只有 `[A-Za-z0-9._-]`、非空、不以 `.` 开头、长度受限的引用才认——本工具生成的一律是
+/// UUID 形式，收紧不会影响任何既有数据（`load_baseline` 对非法引用返回 `None`，
+/// `save_baseline` 直接拒绝，都不猜）。
+pub fn safe_baseline_ref(reference: &str) -> Option<&str> {
+    let trimmed = reference.trim();
+    if trimmed.is_empty() || trimmed.len() > BASELINE_REF_MAX_LEN {
+        return None;
+    }
+    if trimmed.starts_with('.') {
+        return None;
+    }
+    let ok = trimmed
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    ok.then_some(trimmed)
+}
+
+/// 基线文件路径；引用非法（可能越界）时返回 `None`，调用方必须按「不可用」处理。
+fn baseline_file(paths: &SessionPaths, baseline_ref: &str) -> Option<PathBuf> {
+    safe_baseline_ref(baseline_ref)
+        .map(|reference| paths.baselines_dir().join(format!("{reference}.json")))
 }
 
 /// 写入配对基线文件（内容自洽；同一 ref 覆盖写等价）。
@@ -59,17 +85,20 @@ pub fn save_baseline(
     if !record.is_self_consistent() {
         return Err("上次同步的记录内容不一致，无法保存".to_string());
     }
+    let Some(path) = baseline_file(paths, baseline_ref) else {
+        return Err("上次同步的记录引用不合法，已拒绝写入".to_string());
+    };
     std::fs::create_dir_all(paths.baselines_dir()).map_err(|error| error.to_string())?;
     let content = serde_json::to_string_pretty(&record).map_err(|error| error.to_string())?;
     // 基线属于业务完成门禁：必须走会话专用持久化写（design §4）。
-    session_backup::durable_write_str(&baseline_file(paths, baseline_ref), &content)
-        .map_err(|error| error.to_string())?;
+    session_backup::durable_write_str(&path, &content).map_err(|error| error.to_string())?;
     Ok(record)
 }
 
-/// 读取配对基线；缺失/损坏/版本不符/归一化版本不符一律视为不可验证（None）。
+/// 读取配对基线；缺失/损坏/版本不符/归一化版本不符/引用非法一律视为不可验证（None）。
 pub fn load_baseline(paths: &SessionPaths, baseline_ref: &str) -> Option<BaselineRecord> {
-    let text = std::fs::read_to_string(baseline_file(paths, baseline_ref)).ok()?;
+    let path = baseline_file(paths, baseline_ref)?;
+    let text = std::fs::read_to_string(path).ok()?;
     let record: BaselineRecord = serde_json::from_str(&text).ok()?;
     if !record.is_self_consistent() || record.normalization_version != NORMALIZATION_VERSION {
         return None;
@@ -235,7 +264,10 @@ impl BaselineMemo {
         if let Some(state) = version_state(pair) {
             return state;
         }
-        let path = baseline_file(paths, &pair.baseline_ref);
+        let Some(path) = baseline_file(paths, &pair.baseline_ref) else {
+            // 引用非法 = 永远读不到（也不允许写）：按不可验证处理，不去碰目录外的路径。
+            return BaselineState::Unverifiable("上次同步的记录引用不合法".to_string());
+        };
         // 读前身份：命中就直接返回，连文件都不打开。
         let before = stamp_of(&path);
         if let Some(stamp) = before.as_ref() {

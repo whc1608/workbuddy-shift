@@ -344,21 +344,25 @@ fn observe_live(
         &target_member.member_id,
     );
     let decision = session_link::decide_sync(&source_content, &target_content, &baseline);
-    let live = live_preview_binding(
+    let live = live_preview_binding(PreviewInput {
         group,
-        source_member,
-        target_member,
-        &source_content,
-        &target_content,
-        &baseline,
-        decision.verdict,
-        &preview_archive_state(
+        source: Side {
+            member: source_member,
+            content: &source_content,
+        },
+        target: Side {
+            member: target_member,
+            content: &target_content,
+        },
+        baseline: &baseline,
+        verdict: decision.verdict,
+        archive: &preview_archive_state(
             source_paths,
             &source_member.session_id,
             paths,
             &target_member.session_id,
         ),
-    );
+    });
     LiveSyncState {
         source_content,
         target_content,

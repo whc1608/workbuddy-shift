@@ -24,6 +24,16 @@ interface Props {
   onOpenChange: (open: boolean) => void;
   /** 登录目标档位；缺省国内版（零回归）。 */
   variant?: WbVariant;
+  /**
+   * 原位重登（R13 T1.4）：非空时把这次扫码采到的凭据写回**这个**账号记录。
+   *
+   * 复用同一个弹窗而不是另写一套二维码界面：扫码 / 轮询 / 失败动作行与「添加账号」
+   * 完全一致，差别只有后端写回目标（UID / 档位不一致时后端拒写并回错误文案）。
+   * 缺省（`undefined`）= 添加账号，行为与改造前逐字一致。
+   */
+  reloginAccountId?: string;
+  /** 重登目标的显示名：只用于「已更新账号 X」这类文案，缺省时退化为不带名字的说法。 */
+  reloginAccountName?: string;
 }
 
 /** 登录链路文案按档位区分：国内版是扫码授权，国际版只有浏览器 Web 登录授权（无二维码）。 */
@@ -45,10 +55,24 @@ const LOGIN_COPY = {
   },
 } as const;
 
-/** OAuth 登录采集：发起 → 打开浏览器 → 轮询采集结果 → 入库。 */
-export function OAuthLoginDialog({ open, onOpenChange, variant = DEFAULT_VARIANT }: Props) {
+/** OAuth 登录采集：发起 → 打开浏览器 → 轮询采集结果 → 入库（或原位重登写回）。 */
+export function OAuthLoginDialog({
+  open,
+  onOpenChange,
+  variant = DEFAULT_VARIANT,
+  reloginAccountId,
+  reloginAccountName,
+}: Props) {
   const reconcileAccounts = useAccountsStore((s) => s.reconcileAccounts);
   const copy = LOGIN_COPY[variant];
+  /** 是否处于「重新登录某个已有账号」模式：文案与请求参数都随它变。 */
+  const relogin = Boolean(reloginAccountId);
+  const title = relogin ? `重新登录（${variantLabel(variant)}）` : `${copy.title}（${variantLabel(variant)}）`;
+  const description = relogin
+    ? `在浏览器中完成${variant === "ai" ? " Web 登录" : "扫码授权"}后，新凭据会写回${
+        reloginAccountName ? `账号「${reloginAccountName}」` : "该账号"
+      }，不会新增账号记录；登录的账号必须与原账号一致，否则不会覆盖。`
+    : copy.description;
 
   const [busy, setBusy] = useState(false);
   const [loginId, setLoginId] = useState<string | null>(null);
@@ -120,7 +144,8 @@ export function OAuthLoginDialog({ open, onOpenChange, variant = DEFAULT_VARIANT
     setError("");
     setFailure(null);
     try {
-      const res = await api.oauthStart(variant);
+      // 重登模式把目标账号一起带上（缺省时参数与改造前逐字一致）。
+      const res = await api.oauthStart(variant, reloginAccountId);
       setLoginId(res.loginId);
       setUri(res.verificationUri);
       // 国内版沿用自动打开；国际版不自动跳浏览器，让用户自己复制链接到无痕窗口
@@ -153,8 +178,8 @@ export function OAuthLoginDialog({ open, onOpenChange, variant = DEFAULT_VARIANT
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>{copy.title}（{variantLabel(variant)}）</DialogTitle>
-          <DialogDescription>{copy.description}</DialogDescription>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
 
         {!loginId && !result && (
@@ -212,7 +237,9 @@ export function OAuthLoginDialog({ open, onOpenChange, variant = DEFAULT_VARIANT
         {result && (
           <Alert>
             <AlertDescription>
-              已采集账号：{displayName(result)}
+              {relogin ? "已更新账号：" : "已采集账号："}
+              {displayName(result)}
+              {relogin ? "（凭据已替换，需重新登录的标记已清除）" : ""}
             </AlertDescription>
           </Alert>
         )}

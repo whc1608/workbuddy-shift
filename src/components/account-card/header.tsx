@@ -1,4 +1,4 @@
-import { CircleCheck, Ellipsis, Info, RefreshCw, Tag, Trash2 } from "lucide-react";
+import { CircleCheck, Ellipsis, Info, LogIn, RefreshCw, Tag, Trash2 } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -13,6 +13,7 @@ import { cn } from "@/lib/utils";
 import type { AccountCardProps } from "./types";
 import { CompactToolMenu, type CompactToolEntry } from "./compact-tool-menu";
 import { truncateMarkText } from "./formatters";
+import { RELOGIN_MENU_LABEL } from "./refresh-failure-chip";
 import { jetbrainsTooltip, vscodeExtTooltip } from "./status-chips";
 
 interface Props extends AccountCardProps {
@@ -65,7 +66,7 @@ function watermarkTint(kind: WatermarkKind): string | undefined {
   return kind === "vscodeExt" || kind === "jetbrains" ? "text-primary" : undefined;
 }
 
-export function AccountCardHeader({ account, compact = false, codebuddyCliActive, codebuddyCliBusy, codebuddyCliConfigured, codebuddyCliLoading, codebuddyCnIdeActive, codebuddyCnIdeAvailable, codebuddyCnIdeBusy, codebuddyCnIdeLoading, enabledTools, featuresDisabled, jetbrainsActive, jetbrainsAvailable, jetbrainsBusy, jetbrainsInstalled, jetbrainsLoading, jetbrainsPluginInstalled, name, onCheckin, onDelete, onRefresh, onShowInfo, onShowMark, onSwitch, onSwitchCodebuddyCli, onSwitchCodebuddyCnIde, onSwitchJetbrains, onSwitchVscodeExt, statusChips, avatarClass, todayCheckedIn, vscodeExtActive, vscodeExtAvailable, vscodeExtBusy, vscodeExtExtensionInstalled, vscodeExtInstalled, vscodeExtLoading, workbuddyActive }: Props) {
+export function AccountCardHeader({ account, compact = false, codebuddyCliActive, codebuddyCliBusy, codebuddyCliConfigured, codebuddyCliLoading, codebuddyCnIdeActive, codebuddyCnIdeAvailable, codebuddyCnIdeBusy, codebuddyCnIdeLoading, enabledTools, featuresDisabled, jetbrainsActive, jetbrainsAvailable, jetbrainsBusy, jetbrainsInstalled, jetbrainsLoading, jetbrainsPluginInstalled, name, onCheckin, onDelete, onRefresh, onRelogin, onShowInfo, onShowMark, onSwitch, onSwitchCodebuddyCli, onSwitchCodebuddyCnIde, onSwitchJetbrains, onSwitchVscodeExt, statusChips, avatarClass, todayCheckedIn, vscodeExtActive, vscodeExtAvailable, vscodeExtBusy, vscodeExtExtensionInstalled, vscodeExtInstalled, vscodeExtLoading, workbuddyActive }: Props) {
   /**
    * 活跃端按固定优先级收集：workbuddy > codebuddyIde > vscodeExt > jetbrains > codebuddyCli。
    *
@@ -258,6 +259,13 @@ export function AccountCardHeader({ account, compact = false, codebuddyCliActive
               {!demoModeEnabled && (
                 <DropdownMenuItem disabled={featuresDisabled || !onRefresh} onSelect={() => onRefresh?.(account)}>
                   <RefreshCw />刷新 Token
+                </DropdownMenuItem>
+              )}
+              {/* R13 T1.4：原位重登。与「添加账号」同一个 OAuth 流程，成功后凭据写回**这张卡**
+                  的账号（UID / 档位不一致时后端拒写）。演示模式不渲染写操作菜单项。 */}
+              {!demoModeEnabled && (
+                <DropdownMenuItem disabled={featuresDisabled || !onRelogin} onSelect={() => onRelogin?.(account)}>
+                  <LogIn />{RELOGIN_MENU_LABEL}
                 </DropdownMenuItem>
               )}
               <DropdownMenuItem disabled={featuresDisabled || !onShowInfo} onSelect={() => onShowInfo?.(account)}>

@@ -1,0 +1,5 @@
+{"type": "user", "sessionId": "s1", "text": "第 0 句", "ts": 1700000000000}
+{"type": "assistant", "sessionId": "s1", "text": "第 1 句", "ts": 1700000000001}
+{"type": "user", "sessionId": "s1", "text": "第 2 句", "ts": 1700000000002}
+{"type": "assistant", "sessionId": "s1", "text": "第 3 句", "ts": 1700000000003}
+{"type": "user", "sessionId": "s1", "text": "第 4 句", "ts": 1700000000004}

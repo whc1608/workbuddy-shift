@@ -24,9 +24,22 @@ export interface SyncAllCandidates {
   groupIds: string[];
   groupCount: number;
   memberCount: number;
+  /**
+   * 列表里「无法判定先后」的组数（`summaryStatus === "unknown"`）。
+   *
+   * 这些组**不进候选**（筛选口径不变：只同步 `behind`），但必须让用户看见：它们不是
+   * 「已是最新」，而是 core 判不了（缺可验证的配对基线 / 正文读不出），要打开组人工确认。
+   * 不数出来的话，用户只能看到「同步 N 个待同步组」，剩下那些组悄悄不在范围内。
+   */
+  unverifiableGroupCount: number;
 }
 
-/** 只保留「待同步」（`summaryStatus === "behind"`）的组，并汇总落后副本数。 */
+/**
+ * 只保留「待同步」（`summaryStatus === "behind"`）的组，并汇总落后副本数。
+ *
+ * 「无法判定」的组只计数、不进 `groupIds`：判据不放宽，但确认框与提示要能说清「另有几组
+ * 需要人工确认」。
+ */
 export function selectSyncAllCandidates(
   groups: readonly SyncAllCandidateGroup[],
 ): SyncAllCandidates {
@@ -38,6 +51,7 @@ export function selectSyncAllCandidates(
       (total, group) => total + (group.behindMemberCount ?? 0),
       0,
     ),
+    unverifiableGroupCount: groups.filter((group) => group.summaryStatus === "unknown").length,
   };
 }
 
@@ -59,34 +73,41 @@ export function syncAllDialogCopy(
   client: SessionGroupClient,
   groupCount: number,
   memberCount: number,
+  unverifiableGroupCount = 0,
 ): SyncAllDialogCopy {
   const scope = `将一次同步 ${memberCount} 个落后副本（共 ${groupCount} 个组），只做安全快进；存在分歧或无法确认来源的组会整组跳过，并在结果里说明原因。`;
+  // 「无法判定先后」的组不在本次范围内（判据不放宽），但用户必须知道它们存在、以及下一步：
+  // 打开组人工确认。默认 0，老调用点（3 个参数）行为不变。
+  const unverifiableNote =
+    unverifiableGroupCount > 0
+      ? `另有 ${unverifiableGroupCount} 个组无法判定先后（不会自动同步），请打开这些组人工确认。`
+      : "";
   const title = `同步 ${groupCount} 个待同步组？`;
   if (client === "vscodeExt") {
     return {
       title,
-      description: `${scope}运行中的 VS Code 会被关闭并重开：未保存内容由 VS Code 自身提示保护，同步完成后再自动重新打开。`,
+      description: `${scope}${unverifiableNote}运行中的 VS Code 会被关闭并重开：未保存内容由 VS Code 自身提示保护，同步完成后再自动重新打开。`,
       busyText: "正在关闭 VS Code 并同步，请勿关闭本窗口…",
     };
   }
   if (client === "jetbrains") {
     return {
       title,
-      description: `${scope}运行中的 IDEA / PyCharm 会被关闭并重开：未保存内容由 IDE 自身提示保护（最多等待 60 秒），同步完成后再逐个自动重新打开。`,
+      description: `${scope}${unverifiableNote}运行中的 IDEA / PyCharm 会被关闭并重开：未保存内容由 IDE 自身提示保护（最多等待 60 秒），同步完成后再逐个自动重新打开。`,
       busyText: "正在关闭 JetBrains IDE 并同步，请勿关闭本窗口…",
     };
   }
   if (client === "codebuddyIde") {
     return {
       title,
-      description: `${scope}同步前请完全退出 CodeBuddy IDE：它运行时会用内存态覆盖磁盘，本次不会替你关闭。`,
+      description: `${scope}${unverifiableNote}同步前请完全退出 CodeBuddy IDE：它运行时会用内存态覆盖磁盘，本次不会替你关闭。`,
       busyText: "正在同步，请勿关闭本窗口…",
     };
   }
   // WorkBuddy：同步不关闭客户端（写入按会话粒度进行），因此不做任何关闭承诺。
   return {
     title,
-    description: `${scope}本次不会关闭 WorkBuddy，正在使用的客户端不会被中断。`,
+    description: `${scope}${unverifiableNote}本次不会关闭 WorkBuddy，正在使用的客户端不会被中断。`,
     busyText: "正在同步，请勿关闭本窗口…",
   };
 }

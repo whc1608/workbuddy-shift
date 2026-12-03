@@ -63,8 +63,26 @@ pub enum Decision {
 /// - `has_live_session`：是否存在心跳新鲜的 CLI 会话；true 则本次不切（存活门控）。
 /// - `min_remaining`：目标最小剩余积分，低于则不切（默认 0 关闭）。
 ///
-/// 参数都是纯策略输入，调用方（轮换周期与用例）需要逐项显式传入，故刻意放行
-/// `too_many_arguments`；继续往这个签名里加参数前，先考虑是否该引入参数结构体。
+/// # 为什么这里允许 `too_many_arguments`（8 个参数）
+///
+/// **理由**：`decide_target` 是纯策略函数——除了 `now_ms()` 不读任何外部状态，全部输入由
+/// 调用方给齐，用例才能对 7 条规则（有效候选 / 紧迫度 / 已是目标 / 冷却 / 存活门控 / 价值 /
+/// 防抖动）逐条构造现场（`rotate/tests/cycle.rs` 里 `decide_target(...)` 直呼十余次）。
+/// 打包成结构体后，每个用例都要先造一个只填 2~3 个字段、其余全填与本条无关的默认值的
+/// 结构体，判定链本身就淹没在样板里。
+///
+/// **影响**：`cooldown_ms` / `min_gap_ms` / `min_urgency_ms` 是三个**同类型相邻**的 `i64`
+/// 毫秒阈值，写反了编译通过、行为静默改变——「冷却」与「防抖动」互换后表现为该切不切
+/// （积分到期浪费）或频繁来回切（把用户正在用的账号切走），两种症状都要等轮换周期真的
+/// 跑到才暴露。`min_remaining`（`f64`）与 `has_live_session`（`bool`）相邻，写反是编译错，
+/// 这一对能拦住。兜底：`rotate/tests/cycle.rs` 对每条 Skip 原因各有用例
+/// （`respects_cooldown` 等），阈值互换会让「还早」与「刚切过」的文案互换，用例立刻红。
+///
+/// **后续计划**：`cooldown_ms` / `min_gap_ms` / `min_urgency_ms` / `min_remaining` 四项
+/// 同源于一份自动化配置（调用方本来就是一次读出来再逐项传进来）。加第五个阈值之前先把
+/// 它们收成 `RotatePolicy`，签名降到「候选 + 当前账号 + 上次切换时间 + policy + 存活门控」。
+///
+/// **登记位置**：本段注释 + `AGENTS.md` 第 9 节「已登记例外索引」表。
 #[allow(clippy::too_many_arguments)]
 pub fn decide_target(
     candidates: &[Candidate],

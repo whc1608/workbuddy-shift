@@ -65,8 +65,17 @@ fn credential_kind(acc: &Value) -> &'static str {
 /// 账号的展示元数据（不泄露 token）。对照 server.py `account_meta`。
 /// 展示字段一律走 `display_value`：WorkBuddy 5.6 起 nickname/phoneNumber 可能是
 /// 加密信封对象，裸透传会导致前端 React error #31（白屏）。
+///
+/// # 可选字段（加法式）
+///
+/// `refreshFailureReason`（R13 T1.4）是**唯一**一个「只在存在时出现」的键：它把账号库里
+/// 已有的 `refresh_failed_reason` 透出来，让用户在账号卡片上看到「续期/落盘为什么没成功」。
+///
+/// 为什么用「键缺省 = 一切正常」而不是下发 `null`：`null` 与「没有这个信息」在前端必须
+/// 分成两种情况处理，历史上已经踩过一次（`credentialKind` 缺省代表旧后端，不能当成
+/// `"missing"`）。缺省键让旧消费方无条件忽略、新消费方一句 `if (reason)` 就够。
 pub fn account_meta(acc: &Value) -> Value {
-    json!({
+    let mut meta = json!({
         "id": display_value(acc, "id"),
         "uid": display_value(acc, "uid"),
         "email": display_value(acc, "email"),
@@ -96,7 +105,18 @@ pub fn account_meta(acc: &Value) -> Value {
         "lastUsedClient": last_used_client(acc),
         // 注意：`credentialSource`（R6-01）**刻意不下发**——它只在账号库内部决定刷新策略，
         // 暴露出去等于新增契约面（见 R6-01「明确不做」）。
-    })
+    });
+    // 续期暂时失败 / 落盘失败的原因（R13 T1.4）：账号库里的 `refresh_failed_reason` 是
+    // 「暂时失败」通道的既有字段（见 `refresh::mark_temporary_failure`），此前只有诊断包与
+    // 「刷新令牌」的跳过分支能看到它。这里**原样转成 camelCase 键**下发，不做任何改写：
+    // 文案的唯一来源仍是刷新侧（`persist_failure_message` 等），前端只负责展示。
+    //
+    // 键只在有值时出现：没有失败原因 = 键不存在，旧前端读不到的键自然忽略，
+    // 账号库也不需要迁移（历史记录里本来就没有 `refresh_failed_reason`）。
+    if let Some(reason) = get_str(acc, "refresh_failed_reason") {
+        meta["refreshFailureReason"] = Value::String(reason);
+    }
+    meta
 }
 
 /// 「最后使用」来源端的已知取值（与前端 `LAST_USED_CLIENT_LABELS` 一一对应）。

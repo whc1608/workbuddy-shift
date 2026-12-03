@@ -116,6 +116,7 @@ export function AccountsGrid({ page }: { page: AccountsPageController }) {
           onShowMark={page.setMarkTarget}
           onCheckin={checkinAvailable ? page.onCheckin : undefined}
           onRefresh={page.onRefresh}
+          onRelogin={page.setReloginTarget}
           todayCheckedIn={checkinMap[account.id]}
           autoCheckinAllowed={checkinAvailable && autoCheckinSettled ? !excludedCheckinIds.has(account.id) : undefined}
           travelStatus={autoTravelEnabled ? travelMap[account.id] : undefined}

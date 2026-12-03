@@ -235,6 +235,12 @@ pub struct ReportFacts {
     pub credential_config: Option<facts::CredentialConfigFacts>,
     /// 凭据事件。
     pub credential_events: Vec<facts::CredentialEvent>,
+    /// `checkin.keepalive_days`：`<= 0` = 后台保活已被用户关闭（与保活判据同口径），
+    /// `None` = 读不到配置。
+    ///
+    /// 只用于 `[刷新与保活]` 段的一句话：关闭之后事件日志不再增长，若照旧按「距上次事件
+    /// 多久」渲染，报告会永远显示「N 天前」，支持场景里极易被当成「保活坏了」。
+    pub keepalive_days: Option<i64>,
     /// 生成元数据。
     pub generation: GenerationFacts,
 }
@@ -304,6 +310,9 @@ pub fn collect_cheap_sources(
             settings: facts::settings_facts(&bundle),
             credential_config: facts::credential_config_facts(),
             credential_events,
+            keepalive_days: crate::modules::config::load_checkin_config()
+                .get("keepalive_days")
+                .and_then(Value::as_i64),
             generation,
         },
     }
@@ -727,12 +736,22 @@ fn push_credential_health(body: &mut Vec<String>, facts: &ReportFacts) {
 fn push_refresh_section(body: &mut Vec<String>, facts: &ReportFacts, now: i64) {
     let events = &facts.credential_events;
     let latest = events.iter().map(|e| e.ts).max();
-    match latest {
-        Some(ts) => body.push(format!(
-            "  最近一轮保活: {} 前",
-            facts::humanize_span(now - ts)
-        )),
-        None => body.push("  最近一轮保活: 未知".to_string()),
+    // 「关闭保活」与「很久没跑」是两件事：前者是用户的显式选择（事件日志不再增长），
+    // 后者才是可疑。只覆盖这一行，其它字段一字不改。
+    //
+    // 判据必须与保活实现同口径（`refresh::keepalive_effective_threshold_ms` 用 `<= 0`）：
+    // 手编配置写成负数时实际也是「关闭」，这里若只认 `== 0`，报告会显示「N 天前」——
+    // 正好把「用户关了」误报成「保活坏了」。
+    if facts.keepalive_days.is_some_and(|days| days <= 0) {
+        body.push("  最近一轮保活: 后台保活已关闭".to_string());
+    } else {
+        match latest {
+            Some(ts) => body.push(format!(
+                "  最近一轮保活: {} 前",
+                facts::humanize_span(now - ts)
+            )),
+            None => body.push("  最近一轮保活: 未知".to_string()),
+        }
     }
     let counts = facts::outcome_counts(events);
     let counts_line = counts
@@ -741,6 +760,19 @@ fn push_refresh_section(body: &mut Vec<String>, facts: &ReportFacts, now: i64) {
         .collect::<Vec<_>>()
         .join(" ");
     body.push(format!("  outcome 计数: {counts_line}"));
+    // `persist_failed > 0` 时补一句「为什么没算成功、下一步查什么」（issue #202）：
+    // 计数行只有数字，而这一档的成因（磁盘/权限/占用）与处置动作是用户最需要看到的。
+    // 只在真的发生时才多出一行，零值保持原报告的逐行不变。
+    if let Some((_, count)) = counts
+        .iter()
+        .find(|(name, _)| *name == crate::modules::credential_events::ACTION_PERSIST_FAILED)
+    {
+        if *count > 0 {
+            body.push(format!(
+                "  账号库写入失败: {count} 次（续期成功但未落盘，已从成功计数中排除；新凭据保留在内存等待重试，请检查磁盘空间与账号库文件权限）"
+            ));
+        }
+    }
     // 惰性刷新时间没有独立事件来源，只能写未知。
     body.push("  最近一次惰性刷新: 未知".to_string());
 }

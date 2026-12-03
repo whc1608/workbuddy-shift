@@ -19,3 +19,4 @@ export * from "./clients";
 export * from "./diagnostics";
 export * from "./credential";
 export * from "./failure";
+export * from "./legacy-import";

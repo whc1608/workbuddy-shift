@@ -496,16 +496,20 @@ fn status_sync_rejects_unauthorized_status_only() {
     );
     let forged = session_link::save_preview_token(
         &env.paths(),
-        live_preview_binding(
-            &store.groups[0],
-            &source_member,
-            &target_member,
-            &source_content,
-            &target_content,
-            &baseline,
-            SyncVerdict::Identical,
-            &PreviewArchiveState::default(),
-        ),
+        live_preview_binding(PreviewInput {
+            group: &store.groups[0],
+            source: Side {
+                member: &source_member,
+                content: &source_content,
+            },
+            target: Side {
+                member: &target_member,
+                content: &target_content,
+            },
+            baseline: &baseline,
+            verdict: SyncVerdict::Identical,
+            archive: &PreviewArchiveState::default(),
+        }),
     )
     .unwrap();
     let report = sync(

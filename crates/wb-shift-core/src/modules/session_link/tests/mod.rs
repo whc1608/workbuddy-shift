@@ -130,6 +130,9 @@ include!("link_store.rs");
 
 include!("link_store_r12.rs");
 
+// R13 / issue #54：读路径不写盘、下一次正常写才持久化、结构性损坏不猜。
+include!("link_store_r13.rs");
+
 // R11-B：基线读取备忘（同一份基线一次装配只读一次 + 失效口径）。
 include!("baseline_memo.rs");
 

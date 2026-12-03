@@ -12,6 +12,8 @@
 //   4. Tauri capability：不得出现 fs / shell / process 这类宽泛权限
 //   5. lint 抑制棘轮：#[allow(unused_imports)] 不得超过基线（跨平台 cfg 的既有债务），
 //      新增即失败；清理后把 BASELINE 下调
+//   6. 提示（**不是**门禁）：core 模块地图是否穷举——modules 的一级条目名若在
+//      docs/ARCHITECTURE.md 里一次都没出现，打印一行提示（AGENTS 要求新增模块要登记）
 //
 // 用法：node scripts/check-structure.mjs
 import fs from "node:fs";
@@ -185,6 +187,26 @@ const LEGACY_NAME_EXCEPTIONS = new Map([
       plan: "旧目录在用户机上消失（或迁移工具接管）后删除该常量和这条登记",
     },
   ],
+  [
+    "crates/wb-shift-core/src/modules/session_link/legacy_import/detect.rs",
+    {
+      reason:
+        "识别上一代工具的关联存储并做兼容转换：目录名、家目录环境变量、旧会话 id 占位符与旧总摘要前缀都只在这里出现（issue #58）",
+      impact:
+        "只读旧目录、只把旧摘要当校验基准；解析结果不写回旧目录，越界引用另有 safe_baseline_ref 拦截",
+      plan: "旧版用户全部升级完成（或旧目录不再被发现）后，与导入入口一起下线并删除这条登记",
+    },
+  ],
+  [
+    "crates/wb-shift-core/src/modules/session_link/legacy_import/tests/real_v0158.rs",
+    {
+      reason:
+        "真实旧库夹具的回归用例：断言 detect 认的目录名与上一代工具**实际写出**的目录名一致（旧名清单见 rate_limit_hook 的 LEGACY_STORE_DIRS 登记）。名字只作为「旧版真实产物」的证据出现，不是产品名",
+      impact:
+        "只在测试里比对一个目录名字符串；夹具已从真实旧版二进制产出并原样拷回，用例不读真实用户目录、不写任何旧目录",
+      plan: "旧版用户全部升级完成、夹具与导入入口一起下线时，删除这条登记与整个 real_v0158 夹具",
+    },
+  ],
 ]);
 const legacyFiles = [];
 for (const dir of ["crates", "src-tauri", "src", "companion-ui/src", "scripts", "docs", "npm"]) {
@@ -261,6 +283,33 @@ if (allowUnusedImports > ALLOW_UNUSED_IMPORTS_BASELINE) {
   problems.push(
     `#[allow(unused_imports)] 共 ${allowUnusedImports} 处，超过基线 ${ALLOW_UNUSED_IMPORTS_BASELINE}：` +
       "新增抑制必须写理由并登记（AGENTS 第 9 节），或改为显式导入",
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 7) 提示（非门禁）：core 模块地图是否穷举
+// ---------------------------------------------------------------------------
+// 只读提示，不进 `problems`：判据是「一级条目名在 docs/ARCHITECTURE.md 里出现过」，
+// 粗到挡不住「正文提过但模块地图没登记」（`storage` / `process` 这类名字同时是普通英文词），
+// 做成硬门禁会给出无法履约的保证。它的价值只在于挡住「新增模块完全没在任何地方露面」。
+const moduleMapHints = [];
+{
+  const coreModules = path.join(ROOT, "crates/wb-shift-core/src/modules");
+  const archDoc = path.join(ROOT, "docs/ARCHITECTURE.md");
+  if (fs.existsSync(coreModules) && fs.existsSync(archDoc)) {
+    const docText = fs.readFileSync(archDoc, "utf8");
+    for (const entry of fs.readdirSync(coreModules, { withFileTypes: true })) {
+      const name = entry.isDirectory() ? entry.name : entry.name.replace(/\.rs$/, "");
+      if (!entry.isDirectory() && !entry.name.endsWith(".rs")) continue;
+      if (name === "mod" || name === "tests") continue;
+      if (!docText.includes(name)) moduleMapHints.push(name);
+    }
+  }
+}
+if (moduleMapHints.length > 0) {
+  console.warn(
+    `check-structure 提示（非门禁）：以下 core 模块未在 docs/ARCHITECTURE.md 出现，` +
+      `请在「wb-shift-core 模块地图」登记：${moduleMapHints.sort().join(", ")}`,
   );
 }
 

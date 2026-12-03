@@ -84,9 +84,18 @@ export function updateAccountDisplay(
   return call("update_account_display", { accountId, patch });
 }
 
-/** 发起登录：国内版为扫码授权，国际版为浏览器 Web 登录授权；`variant` 缺省为国内版（档位由后端记忆，轮询无需再传）。 */
-export function oauthStart(variant?: WbVariant): Promise<OAuthStartResult> {
-  return call("oauth_start", variantArgs(variant));
+/**
+ * 发起登录：国内版为扫码授权，国际版为浏览器 Web 登录授权；`variant` 缺省为国内版
+ * （档位由后端记忆，轮询无需再传）。
+ *
+ * `reloginAccountId`（R13 T1.4）是**加法式**参数：不传时请求体与改造前逐字一致
+ * （`variantArgs` 的 `undefined` / `{variant}` 原样透传）；传了 = 原位重登那个账号，
+ * 采到的凭据写回这条记录，UID / 档位与目标不一致时后端拒写并返回可读原因。
+ */
+export function oauthStart(variant?: WbVariant, reloginAccountId?: string): Promise<OAuthStartResult> {
+  const base = variantArgs(variant);
+  if (!reloginAccountId) return call("oauth_start", base);
+  return call("oauth_start", { ...base, reloginAccountId });
 }
 
 export function oauthStatus(loginId: string): Promise<OAuthPollResult> {
@@ -145,6 +154,13 @@ export function switchAccount(args: {
   shareSessions?: boolean;
   copySessionIds?: string[];
   syncSelections?: SessionSyncSelection[];
+  /**
+   * 认领后补齐归档（issue #61 方案 2）：只有确认页勾选了那一个选项才传 `true`。
+   *
+   * 缺省（不传 / `false`）与改造前逐字等价：只写工具关联，不碰目标账号的归档状态。
+   * 后端也只对「获授权 + 确为本次新认领」的会话对生效。
+   */
+  archiveClaimed?: boolean;
 }): Promise<SwitchResult> {
   return call("switch_account", args as unknown as Record<string, unknown>);
 }

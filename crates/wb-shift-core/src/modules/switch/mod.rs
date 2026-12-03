@@ -38,6 +38,9 @@ pub const COPY_WITHOUT_RESTART_MESSAGE: &str =
     "本次切换未重启 WorkBuddy（restart=false），已拒绝会话复制请求；如需复制请勾选重启切换";
 pub const SYNC_WITHOUT_RESTART_MESSAGE: &str =
     "本次切换未重启 WorkBuddy（restart=false），已拒绝会话同步请求；如需同步请勾选重启切换";
+/// issue #61：归档补齐同样是会话写入，`restart=false` 时一并拒绝。
+pub const ARCHIVE_WITHOUT_RESTART_MESSAGE: &str =
+    "本次切换未重启 WorkBuddy（restart=false），已拒绝补齐归档请求；如需补齐请勾选重启切换";
 
 mod execute;
 mod plan;

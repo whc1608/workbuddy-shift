@@ -100,6 +100,7 @@ const ROUTES: Record<string, Route> = {
   list_account_sessions: { method: "GET", path: "/api/sessions/account" },
   copy_sessions: { method: "POST", path: "/api/sessions/copy" },
   copy_sessions_cross: { method: "POST", path: "/api/sessions/copy-cross" },
+  preview_session_copy: { method: "POST", path: "/api/sessions/copy-preview" },
   session_links_preview: { method: "POST", path: "/api/session-links/preview" },
   session_links_preview_cross: { method: "POST", path: "/api/session-links/preview-cross" },
   session_pending_writes: { method: "GET", path: "/api/session-writes/pending" },
@@ -123,6 +124,17 @@ const ROUTES: Record<string, Route> = {
   prune_session_groups: { method: "POST", path: "/api/session-groups/prune-dead" },
   // R12 / #54：修复同步记录（只摘失效基线，不动会话内容）。
   repair_session_links: { method: "POST", path: "/api/session-links/repair" },
+  // issue #58：旧版关联导入。检测是只读 GET（启动时问一次），预览与落盘是 POST。
+  legacy_link_import_status: { method: "GET", path: "/api/session-links/legacy-import" },
+  legacy_link_import_preview: {
+    method: "POST",
+    path: "/api/session-links/legacy-import/preview",
+  },
+  legacy_link_import_apply: { method: "POST", path: "/api/session-links/legacy-import/apply" },
+  legacy_link_import_dismiss: {
+    method: "POST",
+    path: "/api/session-links/legacy-import/dismiss",
+  },
   get_checkin_status: { method: "GET", path: "/api/checkin/status" },
   get_credit_expiry: { method: "POST", path: "/api/credits" },
   get_credit_statistics: { method: "GET", path: "/api/credits/stats" },

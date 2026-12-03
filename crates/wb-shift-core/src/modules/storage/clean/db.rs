@@ -2,7 +2,9 @@
 
 use super::CleanContext;
 use crate::modules::session::{LinkNamespace, SessionPaths};
-use crate::modules::session_link::{load_store, with_link_store_write, LinkStore, StoreState};
+use crate::modules::session_link::{
+    load_store, member_variant, with_link_store_write, LinkStore, StoreState,
+};
 use crate::modules::variant::WbVariant;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::Connection;
@@ -348,30 +350,39 @@ pub(crate) fn remove_group_members(
     })
 }
 
-/// 是否存在要摘的成员（先按组档位过滤，再按 `session_id` 命中）。
+/// 是否存在要摘的成员（成员档位等于 `variant` 且 `session_id` 命中）。
+///
+/// 档位判据必须取**成员级** [`member_variant`]：跨档复制产生的组，组级 `variant` 取目标档，
+/// 组内成员各自带自己的档位。先按组级 `variant` 过滤会把「组属目标档、成员属本档」的成员
+/// 全部漏掉——清 `cn` 档时组里的 `cn` 成员留在原组，列表长期显示「内容缺失」。
 fn has_removable_member(store: &LinkStore, variant: WbVariant, session_ids: &[String]) -> bool {
     store.groups.iter().any(|group| {
-        group.variant == variant
-            && group
-                .members
-                .iter()
-                .any(|member| session_ids.iter().any(|id| id == &member.session_id))
+        group.members.iter().any(|member| {
+            member_variant(group, member) == variant
+                && session_ids.iter().any(|id| id == &member.session_id)
+        })
     })
 }
 
 /// 摘成员 + 摘因成员消失而失效的配对基线。
 ///
-/// 摘除规则：**只摘 `pair_bases` 中 `member_ids` 里存在「不在本组 `members[].member_id`
-/// 中」的条目，其余一概不动**——跨组重复成员、同账号多条有效成员一律保持原样。
+/// 摘除规则：**只摘「`session_id` 命中且成员档位等于 `variant`」的成员**，其余成员一律不动
+/// （跨档组里属于别的档位的成员即使 `session_id` 命中也不摘）。档位同样取成员级：这里是全库
+/// 唯一必须在 `iter_mut` 里就地展开的地方——`retain` 闭包已独占借用 `group.members`，无法再
+/// 把整个 `group` 交给 [`member_variant`]，故先拷出 `group_variant` 再 `unwrap_or` 展开；
+/// 与 `session_link::member_variant`（`member.variant.unwrap_or(group.variant)`）同义。
+///
+/// `pair_bases` 仍按「用本组现存成员反向过滤」摘除，规则不变。成员摘空后**不删组**：本函数只
+/// 负责成员与配对，空组由 `sanitize` / `validate_store` 的既有规则处理（与改动前一致）。
 fn drop_members(store: &mut LinkStore, variant: WbVariant, session_ids: &[String]) {
     for group in store.groups.iter_mut() {
-        if group.variant != variant {
-            continue;
-        }
+        let group_variant = group.variant;
         let before = group.members.len();
-        group
-            .members
-            .retain(|member| !session_ids.iter().any(|id| id == &member.session_id));
+        group.members.retain(|member| {
+            let hit = member.variant.unwrap_or(group_variant) == variant
+                && session_ids.iter().any(|id| id == &member.session_id);
+            !hit
+        });
         if group.members.len() == before {
             continue;
         }

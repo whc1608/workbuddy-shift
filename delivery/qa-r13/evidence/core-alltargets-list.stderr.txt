@@ -1,0 +1,6 @@
+   Compiling wb-shift-core v0.7.4 (D:\wb-shift-r13\p5-qa\crates\wb-shift-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 24.09s
+     Running unittests src\lib.rs (D:/wb-shift-r13/target-p5\debug\deps\wb_shift_core-6c810c8cb7b0b4e7.exe)
+     Running tests\cli_auth_sync_e2e.rs (D:/wb-shift-r13/target-p5\debug\deps\cli_auth_sync_e2e-5413028f1f4f9d76.exe)
+     Running tests\encrypted_export_sandbox.rs (D:/wb-shift-r13/target-p5\debug\deps\encrypted_export_sandbox-a9890bc94862e732.exe)
+     Running tests\token_stats_sandbox.rs (D:/wb-shift-r13/target-p5\debug\deps\token_stats_sandbox-699219f330676dd6.exe)

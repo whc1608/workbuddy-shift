@@ -53,7 +53,29 @@ pub async fn preview_session_group_pair(
     .map_err(|error| error.to_string())?
 }
 
-#[allow(clippy::too_many_arguments)] // 与 core 内核同口径：参数都是本次同步的显式输入
+/// 同步一个显式配对（宿主薄包装：解析 → 校验 → 转交 core 的 `session_groups::sync_pair`）。
+///
+/// # 为什么这里允许 `too_many_arguments`（8 个参数）
+///
+/// **理由**：这是 Tauri 命令的**参数表本身**，也就是 IPC 契约：8 个参数名（`rename_all =
+/// "camelCase"` 之后）必须与前端 `invoke` 的载荷键、HTTP DTO、以及 core 的 `sync_pair`
+/// 逐字同序对齐（`scripts/check-command-routes.mjs` 与 `scripts/check-api-contract.mjs`
+/// 会拒绝新增未登记的命令/弱类型边界）。把参数收成单个 struct 会**改变 IPC 形状**
+/// （前端得改成发嵌套对象），那是契约迁移，不属于「清理技术债」；而且这里除了
+/// `SessionClient::parse`、`parse_variant_scope`、`restart.unwrap_or(false)` 之外没有逻辑。
+///
+/// **影响**：8 个参数里 5 个是 `String`（`group_id`、两个 member id、`preview_token`、
+/// `mode`），类型系统完全没有区分度：`source_member_id` 与 `target_member_id` 顺序写反
+/// 不会编译错，会直接把同步方向反过来（覆盖来源那份会话）。真正兜底的不是编译，而是三处
+/// 契约校验：前端 `ROUTES` 的键名必须与命令名同源、`check-command-routes.mjs` 比对命令名
+/// 与路由、以及 core 侧 `resolve_pair` 对「两个成员是否真的属于该组、方向是否合法」的复核
+/// （成员与组不匹配会立即拒绝，不会落到写正文）。
+///
+/// **后续计划**：不为省参数改 IPC 形状。若配对请求将来升级成「一次多目标」（现在一次一对），
+/// 三端一起换成 `PairRequest` DTO，这条 allow 随命令签名一起消失。
+///
+/// **登记位置**：本段注释 + `AGENTS.md` 第 9 节「已登记例外索引」表。
+#[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "camelCase")]
 pub async fn sync_session_group_pair(
     client: String,
@@ -311,6 +333,47 @@ pub async fn repair_session_links(
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+/// 旧版关联导入（issue #58）的四个入口：先 `status` 提示、再 `preview` 分类、
+/// 用户确认后 `apply` 落盘；`dismiss` 只记「稍后再看」。
+///
+/// 四个命令只导 WorkBuddy 命名空间；其它客户端由 core 直接拒绝（不猜、不混命名空间）。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn legacy_link_import_status(client: String) -> Result<Value, String> {
+    let client = session_groups::SessionClient::parse(&client)?;
+    tauri::async_runtime::spawn_blocking(move || session_groups::legacy_import_status(client))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn legacy_link_import_preview(client: String) -> Result<Value, String> {
+    let client = session_groups::SessionClient::parse(&client)?;
+    tauri::async_runtime::spawn_blocking(move || session_groups::legacy_import_preview(client))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn legacy_link_import_apply(
+    client: String,
+    import_unrecoverable: bool,
+) -> Result<Value, String> {
+    let client = session_groups::SessionClient::parse(&client)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        session_groups::legacy_import_apply(client, import_unrecoverable)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn legacy_link_import_dismiss(client: String) -> Result<Value, String> {
+    let client = session_groups::SessionClient::parse(&client)?;
+    tauri::async_runtime::spawn_blocking(move || session_groups::legacy_import_dismiss(client))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 // ---------------------------------------------------------------------------

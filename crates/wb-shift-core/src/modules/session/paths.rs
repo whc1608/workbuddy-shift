@@ -158,6 +158,22 @@ impl SessionPaths {
         self.session_links_dir().join("previews")
     }
 
+    /// 旧版关联导入的**中间态标记**（`session-links/legacy-import-pending.json`）。
+    ///
+    /// 导入是两阶段提交：基线先落盘、主表最后提交。中断时基线文件会先出现而主表还不存在，
+    /// 这个标记说明「那些基线是本工具自己写的」（见 `legacy_import::apply`）；
+    /// `link_store::store::has_unfinished_traces` 据此豁免，避免把可解释的中间态当成
+    /// 不明残片把整库锁成不可写。**不在** `baselines/` / `operations/` 里，因此不会被
+    /// 那两处的扫描当成痕迹或基线。
+    pub fn legacy_import_pending_file(&self) -> PathBuf {
+        self.session_links_dir().join("legacy-import-pending.json")
+    }
+
+    /// 旧版导入提示条的「稍后再看」记录（只影响是否再主动提示，不影响能否导入）。
+    pub fn legacy_import_notice_file(&self) -> PathBuf {
+        self.session_links_dir().join("legacy-import-notice.json")
+    }
+
     pub fn locks_dir(&self) -> PathBuf {
         self.store_root.join("locks")
     }

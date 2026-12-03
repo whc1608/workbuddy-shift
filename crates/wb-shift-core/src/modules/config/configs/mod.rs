@@ -80,6 +80,8 @@ pub use bundle::{
 pub use checkin::{
     add_checkin_log, compact_checkin_logs, default_checkin_config, load_checkin_config,
     load_checkin_config_with_defaults, load_checkin_logs, parse_clock, save_checkin_config,
+    KEEPALIVE_DEFAULT_DAYS, KEEPALIVE_POLICY_VERSION, KEEPALIVE_POLICY_VERSION_FIELD,
+    KEEPALIVE_SHARD_DAYS_DEFAULT, KEEPALIVE_SHARD_DAYS_MAX,
 };
 pub(crate) use credential::{
     load_credential_config_at, load_credential_config_at_with_defaults, save_credential_config_at,
@@ -98,8 +100,8 @@ pub(crate) use automation::{
 pub(crate) use checkin::{
     apply_checkin_config, checkin_config_with_enabled, checkin_log_local_date,
     compact_checkin_logs_at, legacy_checkin_identity, legacy_default_checkin_config,
-    load_checkin_config_at, merge_checkin_config, normalize_checkin_logs, resolve_checkin_config,
-    save_checkin_logs_unlocked,
+    load_checkin_config_at, merge_checkin_config, migrate_legacy_keepalive, normalize_checkin_logs,
+    resolve_checkin_config, rewrite_legacy_keepalive_days, save_checkin_logs_unlocked,
 };
 #[allow(unused_imports)]
 pub(crate) use travel::{

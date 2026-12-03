@@ -7,11 +7,38 @@ use crate::modules::locks;
 // 签到配置 / 日志（对照 server.py load/save_checkin_config / load/save/add_checkin_log）
 // ---------------------------------------------------------------------------
 
+/// 保活政策版本（内部字段 `keepalive_policy_version` 的当前取值）。
+///
+/// 0.7.4 及更早：`keepalive_days == 0` 表示「不按有效期筛选」→ 每天把**全部**明文账号
+/// 轮换一遍。新语义把 0 改成「关闭后台主动保活」，默认值改成 7 天。同一个 0 有两种意思，
+/// 只看值分不出来，因此落盘时写一个版本号：读路径**只有看到版本号**才敢按新语义解释 0。
+///
+/// 兼容约束（改动前先读一遍）：
+/// - 存量用户文件里的 `0` 大概率是 `save_checkin_config` 把出厂默认值固化下来的整份配置
+///   （保存路径写的是 `merge_checkin_config` 的结果），不能当成「用户显式关闭」；
+/// - 反向同理：文件里带 `>= 2` 时那个 0 就是用户的显式选择，读路径一个字节都不许改写。
+pub const KEEPALIVE_POLICY_VERSION: i64 = 2;
+
+/// 内部字段名：保活政策版本（**不进设置页、不进设置包**）。
+pub const KEEPALIVE_POLICY_VERSION_FIELD: &str = "keepalive_policy_version";
+
+/// `keepalive_days` 出厂默认值（天）：`expiresAt` 剩余不足 7 天即进入保活候选。
+pub const KEEPALIVE_DEFAULT_DAYS: i64 = 7;
+
+/// `keepalive_shard_days` 出厂默认值（天）：把「同一天集中到期」摊到 7 个分片日上。
+pub const KEEPALIVE_SHARD_DAYS_DEFAULT: i64 = 7;
+
+/// `keepalive_shard_days` 的合法上限（下限是 1）：超过 30 天等于把保活摊到过期之后。
+pub const KEEPALIVE_SHARD_DAYS_MAX: i64 = 30;
+
 /// 默认签到配置。旧时间窗口字段仅为配置文件兼容保留，调度不再读取。
 ///
 /// `enabled` 默认关闭：全新安装需用户在设置页显式开启；已有用户在
 /// [`load_checkin_config`] 中沿用历史默认（开启），升级不改其状态。
 /// `checkin_start` / `checkin_end` 为空串 = 不限制签到时间段（与改动前行为一致）。
+///
+/// `keepalive_days` 出厂 7 天、`keepalive_shard_days` 出厂 7 个分片：
+/// 0 在新语义下是「关闭后台保活」，不再是「全量轮换」（见 [`KEEPALIVE_POLICY_VERSION`]）。
 pub fn default_checkin_config() -> Value {
     checkin_config_with_enabled(false)
 }
@@ -29,7 +56,9 @@ pub(crate) fn checkin_config_with_enabled(enabled: bool) -> Value {
         "checkin_end": "",
         "start_hour": 6,
         "end_hour": 12,
-        "keepalive_days": 0,
+        "keepalive_days": KEEPALIVE_DEFAULT_DAYS,
+        "keepalive_shard_days": KEEPALIVE_SHARD_DAYS_DEFAULT,
+        KEEPALIVE_POLICY_VERSION_FIELD: KEEPALIVE_POLICY_VERSION,
         "lazy_refresh_hours": 24,
     })
 }
@@ -75,12 +104,18 @@ pub(crate) fn apply_checkin_config(merged: &mut Value, input: &Value) {
         "start_hour",
         "end_hour",
         "keepalive_days",
+        "keepalive_shard_days",
         "lazy_refresh_hours",
     ] {
         if let Some(value) = map.get(key).and_then(Value::as_i64) {
             merged[key] = json!(value);
         }
     }
+    // `keepalive_policy_version` 是**内部**字段：只由本工具写入，绝不从入参采信。否则一份
+    // 旧前端回传（或手工编辑）的配置只要省掉它，读路径就会把用户显式选的 0 重新解释成
+    // 「旧版全量轮换」。范围校验同样不做——与其它数字字段的既有约定一致，越界值由使用处收敛
+    // （分片数在 `refresh::keepalive_shard_count` 里 clamp 到 1–30）。
+    merged[KEEPALIVE_POLICY_VERSION_FIELD] = json!(KEEPALIVE_POLICY_VERSION);
     // 时间段保存归一化：合法值零填充后落盘，非法/非字符串归一为空串（= 不限制）。
     for key in ["checkin_start", "checkin_end"] {
         let normalized = map
@@ -123,6 +158,51 @@ pub(crate) fn load_checkin_config_at(config_path: &Path, logs_path: &Path) -> Va
     resolve_checkin_config(input.as_ref(), config_path.exists() || logs_path.exists())
 }
 
+/// 旧语义的 `0` 就地改写成新默认（[`KEEPALIVE_DEFAULT_DAYS`]）；返回是否真的改写了。
+///
+/// `legacy_semantics` = 「这份配置是在 `0` 还表示『每轮全量轮换』的旧版本里写出来的吗」。
+/// 两个调用方用**不同的证据**回答这个问题，但结论只有这一份实现：
+/// - 读配置（[`migrate_legacy_keepalive`]）：文件里有没有 `keepalive_policy_version`；
+/// - 导入设置包（`configs::bundle`）：包版本是不是 < 2。
+///
+/// 只改 `keepalive_days` 一个字段：`0` 在旧语义里是「不筛选」，在新语义里是「关闭」，
+/// 而「不筛选」等价于新默认 7 天。其它值（含负数的历史脏值）在旧语义下同样是「全量」，
+/// 因此判据用 `<= 0`。
+pub(crate) fn rewrite_legacy_keepalive_days(cfg: &mut Value, legacy_semantics: bool) -> bool {
+    if !legacy_semantics {
+        return false;
+    }
+    let days = cfg
+        .get("keepalive_days")
+        .and_then(Value::as_i64)
+        .unwrap_or(KEEPALIVE_DEFAULT_DAYS);
+    if days > 0 {
+        return false;
+    }
+    cfg["keepalive_days"] = json!(KEEPALIVE_DEFAULT_DAYS);
+    true
+}
+
+/// 读路径的旧语义迁移（[`KEEPALIVE_POLICY_VERSION`]）：**只改内存，不写盘**。
+///
+/// 判据是「盘上有没有版本号」，而不是「合并后的值是多少」：
+/// - 文件里 `keepalive_days == 0` 且**没有** `keepalive_policy_version` → 0.7.4 及更早写下的
+///   配置，那个 0 是旧语义（每天全量轮换）→ 在内存里按新默认 7 天解释；
+/// - 文件里已有 `keepalive_policy_version >= 2` → 0 是用户的显式选择（关闭后台保活），
+///   一个字节都不改。
+///
+/// 为什么不写盘：读路径在设置页回包、设置包导出、保活每一轮、诊断包里都会被调用，任何写盘
+/// 都会把「打开一次设置页」变成一次配置写入，与本仓库「读路径只读」的既有约定冲突。
+/// 版本号由下一次 `save_checkin_config`（用户真的改了设置）顺带落盘。
+pub(crate) fn migrate_legacy_keepalive(merged: &mut Value, raw_input: Option<&Value>) {
+    let stored_version = raw_input
+        .and_then(|value| value.get(KEEPALIVE_POLICY_VERSION_FIELD))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    rewrite_legacy_keepalive_days(merged, stored_version < KEEPALIVE_POLICY_VERSION);
+    merged[KEEPALIVE_POLICY_VERSION_FIELD] = json!(KEEPALIVE_POLICY_VERSION);
+}
+
 pub(crate) fn resolve_checkin_config(input: Option<&Value>, existing_install: bool) -> Value {
     let mut merged = if existing_install {
         legacy_default_checkin_config()
@@ -132,10 +212,14 @@ pub(crate) fn resolve_checkin_config(input: Option<&Value>, existing_install: bo
     if let Some(input) = input {
         apply_checkin_config(&mut merged, input);
     }
+    migrate_legacy_keepalive(&mut merged, input);
     merged
 }
 
 /// 保存签到配置（只保留已知字段）。
+///
+/// `merge_checkin_config` 会把 `keepalive_policy_version` 写成当前版本：落盘是**唯一**
+/// 把旧配置升级到新语义的时机（读路径只做内存迁移）。
 pub fn save_checkin_config(cfg: &Value) -> std::io::Result<()> {
     let merged = merge_checkin_config(cfg);
     std::fs::create_dir_all(store_dir())?;

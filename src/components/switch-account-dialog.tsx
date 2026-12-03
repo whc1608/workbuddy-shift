@@ -12,6 +12,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { DialogAutoHeight } from "@/components/ui/dialog-auto-height";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { SessionSyncSection, type SessionLinksMeta } from "@/components/session-sync-section";
@@ -24,6 +25,7 @@ import * as api from "@/lib/api";
 import { displayName } from "@/lib/account-display";
 import { toggleGroupSelection, toggleSessionSelection, toggleSetKey } from "@/lib/session-selection";
 import { switchAccountSummary } from "@/lib/switch-account-summary";
+import { isDefaultArchiveSyncEnabled } from "@/lib/sync-prefs";
 import { useAuthPermissionGuard } from "@/hooks/use-auth-permission-guard";
 import { useSwitchAccountProgress } from "@/hooks/use-switch-account-progress";
 import { accountVariant, variantAppName } from "@/lib/variant";
@@ -74,6 +76,14 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
    * 文案仍走既有 `asError()` 口径（`needsPermission` 依赖它包含「无权限」）。
    */
   const [failure, setFailure] = useState<api.ApiFailure | null>(null);
+  /**
+   * 本次是否补齐新认领会话的归档（issue #61 方案 2）。
+   *
+   * 语义是「**本次**生效」：初值只由既有偏好决定预勾选状态，用户取消就本次不执行；
+   * 偏好本身不被这里写回（那是设置页「切号时同步归档」的职责）。
+   * 后端只对「获授权 + 确为本次新认领」的会话对生效，原本已关联的组不受影响。
+   */
+  const [archiveClaimed, setArchiveClaimed] = useState(false);
 
   const variant = accountVariant(account);
   const accountId = account?.id;
@@ -101,6 +111,8 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     setSyncGroups([]);
     setLinksMeta(null);
     setTab("links");
+    // 预勾选只看偏好；真正生效仍然取决于用户这一次有没有保留勾选。
+    setArchiveClaimed(isDefaultArchiveSyncEnabled());
     setLoadingSessions(true);
     void api.listSessions(variant)
       .then((res) => {
@@ -156,12 +168,16 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     setFailure(null);
     const requestedCopy = selected.size > 0;
     const requestedSync = syncSelections.length > 0;
+    // 归档补齐只可能发生在「本次真的复制了」的情况下：没有复制就没有新认领的会话对。
+    const requestedArchive = requestedCopy && archiveClaimed;
     try {
       const res = await api.switchAccount({
         accountId: account.id,
         copySessionIds: requestedCopy ? [...selected] : undefined,
         // 勾选绑定预览凭据；执行前后端会重新校验，版本变化则跳过该项。
         syncSelections: requestedSync ? syncSelections : undefined,
+        // 缺省不传 = 与改造前逐字等价（只认领、不归档）。
+        archiveClaimed: requestedArchive ? true : undefined,
       });
         // 结果提示按复制 / 同步 / 恢复 / 临时备份的顺序逐项提示（与原实现一致）。
         notifySwitchResult({ result: res, account, sessions, syncGroups, requestedCopy, requestedSync });
@@ -248,6 +264,24 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
           className={`max-h-[min(22rem,45vh)] overflow-y-auto pr-1 ${LIST_MIN_H}`}
         />
       )}
+      {/* 认领后补齐归档（issue #61 方案 2）：本次可取消，默认不勾选（偏好只决定预勾选）。 */}
+      <div className="space-y-1 pt-1">
+        <label className="flex cursor-pointer items-start gap-2.5 rounded-lg px-2 py-1.5 text-sm hover:bg-muted/60">
+          <Checkbox
+            checked={archiveClaimed}
+            onCheckedChange={(on) => setArchiveClaimed(Boolean(on))}
+            disabled={busy}
+            className="mt-0.5"
+            aria-label="同时补齐新认领会话的归档状态"
+          />
+          <span className="min-w-0 flex-1">
+            同时补齐新认领会话的归档状态
+            <span className="mt-0.5 block text-xs text-muted-foreground">
+              仅对「本次新认领、且来源会话已归档」的那几条生效；目标已在生成中、状态未知或没有归档列时跳过并说明原因。
+            </span>
+          </span>
+        </label>
+      </div>
     </>
   );
 

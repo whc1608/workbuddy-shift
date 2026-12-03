@@ -188,3 +188,110 @@ describe("buildSyncToasts（顺序与空态）", () => {
     expect(toasts[0].tone).toBe("warning");
   });
 });
+
+describe("buildSyncToasts（未执行的副本）", () => {
+  it("未执行只给 info：不参与失败计数，也不被说成「失败」", () => {
+    const toasts = buildSyncToasts({
+      synced: [{ groupId: "g-1" }],
+      groups: [group("g-1", "组一")],
+      // 批次级问题之后的目标：core 侧记进 `notAttempted`，不是 `errors`。
+      notAttempted: [
+        {
+          groupId: "g-2",
+          targetMemberId: "m-2",
+          message: "同批次的前序目标遇到批次级问题（会话数据无法打开），该目标本次未执行",
+        },
+        {
+          groupId: "g-3",
+          targetMemberId: "m-3",
+          message: "同批次的前序目标遇到批次级问题（会话数据无法打开），该目标本次未执行",
+        },
+      ],
+    });
+
+    const info = toasts.filter((item) => item.tone === "info");
+    expect(info).toHaveLength(1);
+    expect(info[0].title).toBe("2 个副本未执行（不是失败）");
+    // 原因原样保留，且同一条原因只出现一次（两个目标同一个批次级原因）。
+    expect(info[0].description).toBe(
+      "同批次的前序目标遇到批次级问题（会话数据无法打开），该目标本次未执行",
+    );
+    // 差额不是失败：不能出现 error，也不能把「成功 N + 失败 M」说成失败。
+    expect(toasts.some((item) => item.tone === "error")).toBe(false);
+  });
+
+  it("未执行与失败并存：两条提示都在，顺序是 未执行 → 失败（info 不盖住失败）", () => {
+    const toasts = buildSyncToasts({
+      errors: [{ error: "目标账号会话写入失败" }],
+      notAttempted: [{ message: "同批次的前序目标遇到批次级问题，该目标本次未执行" }],
+    });
+
+    expect(toasts.map((item) => item.tone)).toEqual(["info", "error"]);
+    expect(toasts[0].title).toBe("1 个副本未执行（不是失败）");
+    expect(toasts[1].title).toBe("部分会话同步失败");
+  });
+
+  it("未执行缺原因时给兜底说明，且不出空态（空态会盖住真实结论）", () => {
+    const toasts = buildSyncToasts({ notAttempted: [{ groupId: "g-1" }] });
+
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0].tone).toBe("info");
+    expect(toasts[0].description).toContain("这些副本没有被改动");
+    // 有「未执行」就不是「什么都需要同步」：空态标题绝对不能同时出现。
+    expect(toasts.map((item) => item.title)).not.toContain("当前没有需要同步的副本");
+  });
+});
+
+/**
+ * 待恢复提示的**语气分级**（R13）。
+ *
+ * 判定不变：`needsRecovery` 为真就代表现场没收敛；变的只是等级。后端（`session::run`）用
+ * `recoveryKind` 说明现场性质，聚合层原样透传：
+ *
+ * - `"retryable"`：只剩可重试的未完成写入，下次同步自动重试 —— 只出 info；
+ * - `"blocking"` 或**缺省**：必须人工处理（后端的判定，或旧后端/插件内核没这个字段）
+ *   —— 照旧出 error，标题与文案逐字不变。
+ */
+describe("buildSyncToasts（待恢复的语气分级）", () => {
+  it("retryable 只出 info，整份提示里零 error", () => {
+    const toasts = buildSyncToasts({ needsRecovery: true, recoveryKind: "retryable" });
+
+    expect(toasts).toEqual([
+      {
+        tone: "info",
+        title: "有写入会在下次同步自动完成",
+        description: "上次有一项写入还没完成，下次同步会自动重试",
+      },
+    ]);
+    // 可重试的写入不需要用户动手：一次 error 都不该出现。
+    expect(toasts.some((item) => item.tone === "error")).toBe(false);
+  });
+
+  it("retryable 也保留临时备份原因（有原因时不吞掉细节）", () => {
+    const toasts = buildSyncToasts({
+      needsRecovery: true,
+      recoveryKind: "retryable",
+      temporaryFiles: [{ reason: "映射库暂时不可用" }],
+    });
+
+    expect(toasts).toEqual([
+      { tone: "info", title: "有写入会在下次同步自动完成", description: "映射库暂时不可用" },
+    ]);
+  });
+
+  it("缺省 recoveryKind（旧后端 / 插件内核）保守回退成 error，文案逐字不变", () => {
+    const toasts = buildSyncToasts({ needsRecovery: true, temporaryFiles: [] });
+
+    expect(toasts).toEqual([
+      { tone: "error", title: "会话操作待恢复", description: "已保留恢复所需材料。" },
+    ]);
+  });
+
+  it("blocking 仍是 error，且不受 info 干扰", () => {
+    const toasts = buildSyncToasts({ needsRecovery: true, recoveryKind: "blocking" });
+
+    expect(toasts).toEqual([
+      { tone: "error", title: "会话操作待恢复", description: "已保留恢复所需材料。" },
+    ]);
+  });
+});

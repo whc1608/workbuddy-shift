@@ -9,6 +9,8 @@
  * - 同一 key 在途时，后来者 join **同一个** Promise，绝不重复请求（`force` 也一样）；
  * - 只缓存**成功**结果，并记录写入时刻 `at = Date.now()`；失败时清空在途、
  *   不写缓存、错误原样抛给调用方（页面据此展示重试入口）；
+ * - 失效带**代次校验**：失效前发出的请求即使晚到，也只把结果交给本次调用方，
+ *   不写回缓存（否则「手动刷新清掉的旧值」会被在途请求复活）；
  * - 不改变后端响应形状，不新增接口。
  *
  * 依赖方向：`src/lib/*.ts` 纯逻辑层，只依赖 `@/lib/api` 与 `@/lib/types`，不引入 React。
@@ -34,6 +36,19 @@ interface CacheEntry<T> {
 /** Token 统计没有入参（只有一个 key），因此只保留一份在途请求。 */
 let tokenEntry: CacheEntry<TokenStatistics> | null = null;
 let tokenInflight: Promise<TokenStatistics> | null = null;
+
+/**
+ * 缓存**代次**（纪元计数）：每次 `invalidate*Cache()` 递增。
+ *
+ * 只清 `entry` 挡不住在途请求：请求 A 在途 → 用户手动刷新成功 → 缓存被清 →
+ * A 才返回，直接把**失效前发起**的旧结果写回缓存，下一次进页照样读到旧数字。
+ * 因此请求发出时记下代次，返回时若代次已变就**只把结果交给本次调用方、不写缓存**。
+ * 不吞成功回调：等待这次响应的页面仍然要拿到数据。
+ */
+let tokenEpoch = 0;
+
+/** 积分统计的代次（同 `tokenEpoch`，两个 key 各自独立失效）。 */
+let creditEpoch = 0;
 
 /**
  * 积分统计的 key 是 `refresh`：`refresh=true` 会重新采集官方用量，
@@ -69,8 +84,10 @@ export function loadTokenStatistics(opts?: { force?: boolean }): Promise<TokenSt
   if (tokenInflight !== null) return tokenInflight;
   if (!force && tokenEntry !== null) return Promise.resolve(tokenEntry.value);
 
+  const requestedEpoch = tokenEpoch;
   const request = api.getTokenStatistics().then((value) => {
-    tokenEntry = { value, at: Date.now() };
+    // 代次已变 = 这次请求是在某次失效**之前**发出的，结果可能已过期：只回给调用方。
+    if (tokenEpoch === requestedEpoch) tokenEntry = { value, at: Date.now() };
     return value;
   });
   tokenInflight = request;
@@ -98,8 +115,10 @@ export function loadCreditStatistics(refresh = false): Promise<CreditStatistics>
   if (inflight !== undefined) return inflight;
   if (!refresh && creditEntry !== null) return Promise.resolve(creditEntry.value);
 
+  const requestedEpoch = creditEpoch;
   const request = api.getCreditStatistics(refresh).then((value) => {
-    creditEntry = { value, at: Date.now() };
+    // 代次已变 = 这次请求是在某次失效**之前**发出的，结果可能已过期：只回给调用方。
+    if (creditEpoch === requestedEpoch) creditEntry = { value, at: Date.now() };
     return value;
   });
   creditInflight.set(refresh, request);
@@ -111,7 +130,7 @@ export function loadCreditStatistics(refresh = false): Promise<CreditStatistics>
 }
 
 /**
- * 丢弃本地缓存值（在途请求不受影响）。
+ * 丢弃本地缓存值（在途请求不受影响——但也**不许它事后把旧值写回缓存**，见 `creditEpoch`）。
  *
  * 预热里 `refreshOfficialUsage()` 成功后服务端已经写入新的官方用量，此时必须让
  * 下一次 `loadCreditStatistics(false)` 真正回读服务端结果，而不是把几秒前的旧值
@@ -119,6 +138,7 @@ export function loadCreditStatistics(refresh = false): Promise<CreditStatistics>
  */
 export function invalidateCreditStatisticsCache(): void {
   creditEntry = null;
+  creditEpoch += 1;
 }
 
 /**
@@ -131,6 +151,7 @@ export function invalidateCreditStatisticsCache(): void {
  */
 export function invalidateTokenStatisticsCache(): void {
   tokenEntry = null;
+  tokenEpoch += 1;
 }
 
 /**
@@ -140,6 +161,8 @@ export function invalidateTokenStatisticsCache(): void {
 export function __resetStatsCacheForTests(): void {
   tokenEntry = null;
   tokenInflight = null;
+  tokenEpoch = 0;
   creditEntry = null;
+  creditEpoch = 0;
   creditInflight.clear();
 }

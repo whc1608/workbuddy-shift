@@ -144,7 +144,24 @@ companion-core → companion-runtime → companion-desktop → src-tauri（仅�
   `crates/wb-shift-core/src/modules/rate_limit_hook/mod.rs` 的 `LEGACY_STORE_DIRS`（上一代数据目录名，
   只用于**识别并清理**它遗留的 `hook.sh` 与注册条目：不认出就会双触发、事件写进已废弃目录，
   hook 永远装不上——2026-11-17 实证。只读不删旧目录，旧目录在用户机上消失后连同
-  `scripts/check-structure.mjs` 的 `LEGACY_NAME_EXCEPTIONS` 登记一起删除）。
+  `scripts/check-structure.mjs` 的 `LEGACY_NAME_EXCEPTIONS` 登记一起删除）、
+  `crates/wb-shift-core/src/modules/session_link/legacy_import/detect.rs`（上一代工具的旧数据目录名、
+  旧会话 id 占位符与旧总摘要前缀，只用于**只读识别**旧版数据目录并做兼容转换：不认出旧目录就
+  发现不了待导入的关联，不认出旧占位符/旧摘要前缀就没法用旧算法校验旧基线自洽、也就没法拿
+  成员正文重算新摘要。**不用于任何写入路径，也不进任何 UI 文案**——旧目录只读、解析结果不回写，
+  越界引用另有 `safe_baseline_ref` 拦截；旧版用户全部升级完成后与该导入模块一起下线，并删除
+  `scripts/check-structure.mjs` 里的表项登记）、
+  `crates/wb-shift-core/src/modules/session_link/legacy_import/tests/real_v0158.rs`（真实旧库夹具的
+  回归用例：断言 detect 认的目录名与上一代工具**实际写出**的目录名一致——夹具是用 v0.1.58 真实
+  二进制跑完整链路后原样拷回的，用例只比对一个目录名字符串，**不读真实用户目录、不写旧目录**；
+  旧版用户全部升级完成后与夹具、导入入口一起下线并删除表项登记）。
+
+上一条清单里**只有 3 处**含旧产品名字面量、需要在 `scripts/check-structure.mjs` 的
+`LEGACY_NAME_EXCEPTIONS` 里按文件登记（`rate_limit_hook/mod.rs`、`legacy_import/detect.rs`、
+`legacy_import/tests/real_v0158.rs`，每项都带 `reason` / `impact` / `plan`）。其余几处是旧 slug、
+旧偏好 key 或**连写形式**（`WorkBuddySwitch.exe`）、`astra.*` key，不含
+`workbuddy[-_ ]switch` / `wb[-_]switch` 两种模式，脚本不拦、也就不该往表里加。改这一节时
+两边一起数：`node scripts/check-structure.mjs` 通过时会打印「已登记例外 N 处」，N 必须等于 3。
 
 ## 8. 数据与安全
 
@@ -188,6 +205,48 @@ companion-core → companion-runtime → companion-desktop → src-tauri（仅�
 4. **登记位置**：`crates/wb-shift-server/src/listen.rs`、`crates/wb-shift-server/src/api/host_guard.rs`
    的文件头与本节；用户侧说明在 [`docs/docker.md`](docs/docker.md) 的「安全须知」。
 
+### 已登记例外索引
+
+「登记位置」这一项的统一落点：四件事的全文写在各处注释 / 登记表里，这里只列「位置 + 一句话
+理由」。**新增例外必须在这张表里加一行**，否则下一轮没人找得到（即使注释写得再全）。
+
+本表登记的是**已按第 9 节把四项写清**的例外：
+
+| 位置 | 一句话理由 |
+| --- | --- |
+| `crates/wb-shift-core/src/modules/session/copy/entry.rs` 的 `#[allow(clippy::too_many_arguments)]`（`session_copy_preview_at`） | 9 个参数是两个对外预览入口的公共输入，且刻意不收 `CopyContext`（预览必须把 `pending` / `rows` / 四个增强开关钉成固定值，交出去就会与执行口径分叉）。四件事在函数上方 doc 的「为什么这里允许 `too_many_arguments`」小节。 |
+| `crates/wb-shift-core/src/modules/switch/execute.rs` 的 `#[allow(clippy::too_many_arguments)]`（`switch_account`） | 7 个参数都是一次切换请求的显式输入，打包成结构体只会让两个宿主各多一层逐字段映射。四件事在函数上方 doc 的同名小节。 |
+| `crates/wb-shift-core/src/modules/session/copy/plan_execute.rs` 的 `#[allow(clippy::too_many_arguments)]`（`finish_copy_from_body`） | 8 个参数是一次复制写入的显式输入，刻意不收进 `CopyContext`；最贵的错法是把同类型的 `paths`（目标档）与 `source_paths`（来源档）写反——正文会写回源档。生产调用点只 1 处。四件事在函数上方 doc 的同名小节。 |
+| `crates/wb-shift-core/src/modules/rotate/decision.rs` 的 `#[allow(clippy::too_many_arguments)]`（`decide_target`） | 纯策略函数，用例要逐条构造 8 条规则的现场；三个同类型相邻的 `i64` 毫秒阈值（冷却 / 防抖动 / 紧迫度）写反不报编译错。后续加阈值前收成 `RotatePolicy`。四件事在函数上方 doc 的同名小节。 |
+| `crates/wb-shift-core/src/modules/session_groups/sync.rs` 的 `#[allow(clippy::too_many_arguments)]`（`sync_pair`） | 8 个参数就是「显式配对同步」的请求面，Tauri command 与 HTTP handler 各有一份逐字段映射；`source_member_id` / `target_member_id` 写反会把同步方向反过来（覆盖来源会话）。后续只随「多目标」升级一起改。四件事在函数上方 doc 的同名小节。 |
+| `crates/wb-shift-core/src/modules/session/exec/backup.rs` 的 `#[allow(clippy::too_many_arguments)]`（`create_sync_backup`） | 8 个参数与 `SyncBackupManifest` 的字段一一对应（目录三件、正文路径、两个时间戳、基线 ref）；两个相邻 `i64` 时间戳写反会让「这次写入有没有生效」判到另一个时间。后续收成 `ManifestTimes`。四件事在函数上方 doc 的同名小节。 |
+| `src-tauri/src/commands/groups.rs` 的 `#[allow(clippy::too_many_arguments)]`（`sync_session_group_pair`） | 这是 Tauri 命令的参数表本身 = IPC 契约，收 struct 会改变 IPC 形状；5 个 `String` 无类型区分度，靠三处契约脚本与 core 侧 `resolve_pair` 复核兜底。四件事在函数上方 doc 的同名小节。 |
+| `scripts/check-structure.mjs` 的 `LEGACY_NAME_EXCEPTIONS`，`session_link/legacy_import/detect.rs` 一条 | 只读识别上一代工具的旧数据目录名、旧会话 id 占位符与旧总摘要前缀，用于兼容转换；不写旧目录。三项 `reason` / `impact` / `plan` 就写在表项里。 |
+
+> **「不在表里」不等于「允许」。**
+> R13 技术债轮已把 `grep -rn "allow(clippy::too_many_arguments)" crates/ src-tauri/` 的**全部**
+> 13 处逐条补齐第 9 节的四件事并登记到本表；同一轮还删掉了
+> `diagnostics/mod.rs` 上一条**从未触发**的 `#[allow(clippy::module_inception)]`
+> （删掉后 `cargo clippy -p wb-shift-core --all-targets -- -D warnings` 仍然通过：
+> `mod redact` 的父模块是 `diagnostics`，两者不同名，lint 本就不会触发——留一条不触发的
+> allow 比不写理由更糟）。所以现在的清单是**可穷举**的：grep 出来的条数应当恰好等于本表
+> 里 `too_many_arguments` 的行数，多出来的就是未登记。新增例外仍必须加一行，**不要拿
+> 「不在表里」当先例**。
+>
+> R13 重构轮（p12）按各处注释里已经写好的「后续计划」**真正消掉**了其中 6 处，改用参数
+> 结构体（`storage/sessions.rs` 的 `ScanCtx` + `IdSets`、`codebuddy_ide_session_sync/db_register.rs`
+> 的 `RegisterPair`、`session/copy/db.rs` 的 `CopyRowInput`、`session/sync/preview.rs` 的
+> `PreviewInput` + `Side`，后者一次消掉三处）。对应 6 行已从上表删除，剩余 **7 处 / 7 行**，
+> 穷举关系不变：`grep -rn "allow(clippy::too_many_arguments)" crates/ src-tauri/ | wc -l`
+> 应得 7，与本表行数相等（无锚点的朴素 grep 也直接可用——被收掉的那几处文件里，注释改写成
+> 「clippy 的 `too_many_arguments` 豁免」，不再复述带 `allow(...)` 的字面量，否则朴素 grep
+> 会把历史说明也算成一条例外）。**没有**新增任何 `allow` 来压新的 clippy 告警。
+
+复核方式（两个数字必须相等，2026-12-03 重构后实测 **7 / 7**）：
+`grep -rn "allow(clippy::too_many_arguments)" crates/ src-tauri/ | wc -l` 得到的条数，
+与本表里带 `too_many_arguments` 的行数逐条对照，行的粒度是「函数」而不是「文件」。
+`clippy::module_inception` 现存 **0** 处（仅剩的那条不触发的 allow 已删），因此本表**不应**再出现该类目。
+
 ## 10. 规则 → 门禁对照（CI 实际执行的）
 
 | 规则 | 门禁 | 位置 |
@@ -206,6 +265,7 @@ companion-core → companion-runtime → companion-desktop → src-tauri（仅�
 | 只用 pnpm（`pnpm-lock.yaml` 存在、无其它锁文件） | 同上脚本的锁文件检测 | 本机 + CI |
 | 悬浮窗演示桥一致 | `node scripts/check-companion-contract.mjs` | 本机 + CI |
 | 结构约束（长文件豁免表、core 依赖方向、旧名称、capability 最小化、lint 抑制棘轮） | `node scripts/check-structure.mjs` | test.yml · lint job |
+| 发布资产的名字规则（预发布版本也要认成带版本号的安装包；离线自测，不联网） | `python scripts/check-release-assets.py --selftest` | test.yml · lint job |
 | 发版后验收结果契约（结果 JSON 字段 / `status` 词表 / `upgradeMode` 词表 / 禁用口径） | `python3 scripts/smoke/common.py selftest`（离线），Gate 用 `scripts/smoke/render-conclusion.py --gate` | release-smoke.yml · 各验收 job 的 Gate + triage |
 | 最低 Rust 版本 1.95 | `cargo +1.95 check -p wb-shift-core -p wb-shift-server -p companion-core -p companion-runtime --all-targets` | test.yml · msrv job |
 | 格式 | `cargo fmt --all -- --check` | 本机 + CI |
@@ -214,12 +274,15 @@ companion-core → companion-runtime → companion-desktop → src-tauri（仅�
 
 - 本机验证命令（Windows GNU 环境需要 PATH 含 `D:\Rust\cargo\bin;D:\mingw64\bin`）：
   `cargo fmt --all -- --check`、三个 clippy 目标、
-  `cargo test -p wb-shift-core`（本机 Windows GNU：891 通过；平台 cfg 会增减）、
+  `cargo test -p wb-shift-core`（2026-12-03 一次实测：lib 2030 通过 / 0 失败 / 5 ignored，另有 4 个
+  集成测试二进制 5 + 1 + 1 + 0，合计 2037；**这个数字每轮都在涨，平台 cfg 也会增减，不要按它判断
+  测试是否跑全，一律以 `cargo test` 实测为准**）、
   `cargo test -p wb-shift-server`、companion 两个 test、`pnpm test`、`pnpm run typecheck`、
   `pnpm run lint`、`pnpm run build`、`pnpm --filter workbuddy-shift-companion-ui run typecheck/test/build:embed`、
   `node scripts/check-versions.mjs`、`node scripts/check-command-routes.mjs`、
   `node scripts/check-api-contract.mjs`、`node scripts/check-rust-locks.mjs`、
-  `node scripts/check-structure.mjs`、`node scripts/check-companion-contract.mjs`。
+  `node scripts/check-structure.mjs`、`node scripts/check-companion-contract.mjs`、
+  `python scripts/check-release-assets.py --selftest`。
 - 工具链：`Cargo.toml` 的 `[workspace.package] rust-version = 1.95` 是**实测**最低版本
   （`cargo +1.95 check --workspace --all-targets`，本机 Windows GNU）；CI 用 stable 构建，
   另有 msrv job 防止无意中使用更新语法。Node 要求见 `package.json` 的 `engines`；

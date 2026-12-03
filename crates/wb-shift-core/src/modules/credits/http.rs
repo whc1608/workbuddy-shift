@@ -143,6 +143,12 @@ pub async fn authenticated_post(account: &Value, url: &str, body: Value) -> Valu
         .0
 }
 
+/// **本模块所有上游请求的唯一出口**。
+///
+/// 出口处先做一次「有没有凭据」的前置判定：没有就**一个字节都不发**，直接返回
+/// [`missing_credential_response`]。放在这里而不是各个调用点，是因为会发请求的入口有
+/// 三条（`authenticated_request` 的首发与 401 重试、`post_with_fallback` 的路径候选、
+/// 旧接口回退），逐个改必然漏掉一条 —— 而那一条就是用户看到的「网关拦截」。
 async fn send_req(
     account: &Value,
     url: &str,
@@ -150,6 +156,9 @@ async fn send_req(
     body: Option<&Value>,
     resource_headers: bool,
 ) -> Value {
+    if let Some(response) = missing_credential_response(account) {
+        return response;
+    }
     let headers = if resource_headers {
         resource_auth_headers(account, request_origin(url))
     } else {

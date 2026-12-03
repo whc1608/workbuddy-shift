@@ -147,11 +147,9 @@ pub(super) fn sync_sessions_for_switch_at(
     }
 
     let unfinished_after = session_link::pending_operations(paths, variant);
-    let needs_recovery = store_broken || !recovery.is_clean() || !unfinished_after.is_empty();
+    let recovery_fields = recovery_report_fields(store_broken, &recovery, unfinished_after.len());
     let mut report = json!({ "synced": synced, "skipped": skipped, "errors": errors });
-    if needs_recovery {
-        report["needsRecovery"] = json!(true);
-    }
+    apply_recovery_fields(&mut report, recovery_fields);
     // 本轮同步之后再扫一遍：当前项的清理失败/保护残留必须出现在报告里。
     report["temporaryFiles"] = json!(session_backup::maintain(paths, variant));
     if let Some(items) = report.get_mut("synced").and_then(Value::as_array_mut) {
@@ -357,11 +355,9 @@ pub(super) fn sync_sessions_cross_at(
     }
 
     let unfinished_after = session_link::pending_operations(target.paths, variant);
-    let needs_recovery = store_broken || !recovery.is_clean() || !unfinished_after.is_empty();
+    let recovery_fields = recovery_report_fields(store_broken, &recovery, unfinished_after.len());
     let mut report = json!({ "synced": synced, "skipped": skipped, "errors": errors });
-    if needs_recovery {
-        report["needsRecovery"] = json!(true);
-    }
+    apply_recovery_fields(&mut report, recovery_fields);
     report["temporaryFiles"] = json!(session_backup::maintain(target.paths, variant));
     if let Some(items) = report.get_mut("synced").and_then(Value::as_array_mut) {
         reconcile_reported_cleanup(items);
@@ -390,3 +386,98 @@ pub(super) fn sync_sessions_cross_at(
 }
 
 // ---------------------------------------------------------------------------
+// 报告口径：needsRecovery（必须人工处理）与 retryableRecovery（下次自动重试）
+// ---------------------------------------------------------------------------
+
+/// `needsRecovery` 为真时的细分口径：现场**必须人工处理**（关系表/操作日志损坏，
+/// 或恢复流程判定中间产物被改动/丢失）。
+///
+/// 这是与前端之间的**线上契约取值**（`sessionSync.recoveryKind`）。聚合层
+/// （`session_groups::sync` 的 `merge_sync_report`）只做「blocking 优先」的单调合并，
+/// 判定本身仍只在这里定义一次。
+pub const RECOVERY_KIND_BLOCKING: &str = "blocking";
+
+/// `needsRecovery` 为真时的细分口径：只剩**下次同步会自动重试**的未完成写入
+/// （瞬时 IO，例如映射库/关联表暂不可用、本轮刚产生还没来得及收敛的记录）。
+pub const RECOVERY_KIND_RETRYABLE: &str = "retryable";
+
+/// 同步报告的两个恢复口径字段。
+///
+/// 返回值从 `(bool, usize)` 改成结构体（而非再加一个元组元素）：两处调用点已经要靠
+/// 位置记顺序，三个裸布尔/计数更容易串。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RecoveryReportFields {
+    /// 是否要求恢复（**既有契约**：语义与取值都不变）。
+    pub needs_recovery: bool,
+    /// 可重试的异常项条数（只在 `> 0` 时下发 `retryableRecovery`）。
+    pub retryable_recovery: usize,
+    /// `needs_recovery` 为真时的细分：`blocking` / `retryable`；为假时 `None`
+    /// （此时报告里不出现 `recoveryKind` 字段）。
+    pub kind: Option<&'static str>,
+}
+
+/// 同步报告的两个恢复口径字段：`needsRecovery`、`recoveryKind` 与 `retryableRecovery`。
+///
+/// 为什么不用 [`RecoveryReport::is_clean`]：那个口径是**复制准入闸门**用的
+/// （`copy/plan.rs` 的 `unusable`）——有任何异常项（含可重试的瞬时 IO）都不许继续写
+/// 第二个副本。报告要回答的是另一个问题：现场是「下次同步会自动重试」还是「必须人工
+/// 处理」。把可重试项算进 `needsRecovery`，用户看到的是一条永远自愈的假警报。
+///
+/// `unfinished_after > 0` 等价于 `!pending.is_empty()`：本轮之后仍有未完成的操作记录，
+/// 说明现场还没收敛，照旧要求恢复——这一条不区分是否可重试（记录还在就是没写完）。
+///
+/// **为什么这个分支能细分**：恢复流程（`session/recovery.rs`）处理的记录集合与
+/// `session_link::pending_operations` 的过滤条件完全相同（`variant == variant &&
+/// phase.is_unfinished()`），而 `recover_operation` 只有三个出口：`Recovered` /
+/// `Abandoned`（两者都把阶段推进到终态才返回）与 `NeedsRecovery`（进
+/// `report.needs_recovery`，`retryable` 原样带出）。所以「一条记录仍是未完成、
+/// 但恢复没把它判成 blocking」只可能是：可重试的瞬时失败、或本轮同步**刚产生**的记录。
+/// 两类都会在下一次同步开头被 `recover_pending_session_operations*` 再处理一遍，
+/// 因此细分 `retryable` 是安全的（判定不变，只是前端措辞从 error 降为 info）。
+///
+/// 抽成函数的原因：让同档（[`sync_sessions_for_switch_at`]）与跨档
+/// （[`sync_sessions_cross_at`]）两个入口**由构造保证逐字一致**，并且能直接对
+/// 「只有可重试项」这种真实环境几乎构造不出来的现场做单测。
+pub(super) fn recovery_report_fields(
+    store_broken: bool,
+    recovery: &RecoveryReport,
+    unfinished_after: usize,
+) -> RecoveryReportFields {
+    // 必须人工处理的两个来源：关系表/操作日志损坏，或恢复流程判定现场不可解释。
+    let blocking = store_broken || !recovery.blocking_issues().is_empty();
+    // 与改动前逐字等价的原表达式：
+    // `store_broken || !recovery.blocking_issues().is_empty() || unfinished_after > 0`。
+    let needs_recovery = blocking || unfinished_after > 0;
+    let retryable_recovery = recovery.retryable_issues().len();
+    // 非 blocking 却仍要求恢复，只可能来自 `unfinished_after > 0`（见上）：这是「本轮之后
+    // 还留着未完成记录，恢复流程没把它判成必须人工处理」，下次同步会自动重试。
+    let kind = if blocking {
+        Some(RECOVERY_KIND_BLOCKING)
+    } else if needs_recovery {
+        Some(RECOVERY_KIND_RETRYABLE)
+    } else {
+        None
+    };
+    RecoveryReportFields {
+        needs_recovery,
+        retryable_recovery,
+        kind,
+    }
+}
+
+/// 把恢复口径字段写进报告：`needsRecovery`（既有契约）→ `recoveryKind`（细分，只在
+/// `needsRecovery` 为真时出现）→ `retryableRecovery`（只在 `> 0` 时出现）。
+///
+/// 两个入口共用本函数（而不是各自写三行）：字段的出现条件只在这里定义一次，
+/// 「同档与跨档逐字一致」由构造保证。
+pub(super) fn apply_recovery_fields(report: &mut Value, fields: RecoveryReportFields) {
+    if fields.needs_recovery {
+        report["needsRecovery"] = json!(true);
+        if let Some(kind) = fields.kind {
+            report["recoveryKind"] = json!(kind);
+        }
+    }
+    if fields.retryable_recovery > 0 {
+        report["retryableRecovery"] = json!(fields.retryable_recovery);
+    }
+}

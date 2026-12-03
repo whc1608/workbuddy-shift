@@ -1,0 +1,29 @@
+$ eslint src companion-ui/src --max-warnings=9
+
+D:\wb-shift-r13\p5-qa\companion-ui\src\desktop\components\Rail.tsx
+  206:86  warning  React Hook React.useLayoutEffect has missing dependencies: 'controller' and 'ghost.key'. Either include them or remove the dependency array  react-hooks/exhaustive-deps
+
+D:\wb-shift-r13\p5-qa\src\components\session-sync-section.tsx
+  140:6  warning  React Hook useLayoutEffect has missing dependencies: 'autoArchiveDefault' and 'onChange'. Either include them or remove the dependency array. If 'onChange' changes too often, find the parent component that defines it and wrap that definition in useCallback  react-hooks/exhaustive-deps
+  157:6  warning  React Hook useEffect has a missing dependency: 'onMetaChange'. Either include it or remove the dependency array. If 'onMetaChange' changes too often, find the parent component that defines it and wrap that definition in useCallback                           react-hooks/exhaustive-deps
+
+D:\wb-shift-r13\p5-qa\src\components\switch-account-dialog.tsx
+  131:6  warning  React Hook useLayoutEffect has a missing dependency: 'setPermCheck'. Either include it or remove the dependency array  react-hooks/exhaustive-deps
+
+D:\wb-shift-r13\p5-qa\src\hooks\use-auth-permission-guard.ts
+  66:6  warning  React Hook useEffect has a missing dependency: 'onError'. Either include it or remove the dependency array. If 'onError' changes too often, find the parent component that defines it and wrap that definition in useCallback  react-hooks/exhaustive-deps
+
+D:\wb-shift-r13\p5-qa\src\lib\persisted-preference.ts
+  110:6  warning  React Hook useEffect has a missing dependency: 'options'. Either include it or remove the dependency array  react-hooks/exhaustive-deps
+
+D:\wb-shift-r13\p5-qa\src\pages\accounts\signals\use-client-status-signals.ts
+  126:6  warning  React Hook useEffect has missing dependencies: 'refreshCodebuddyCliStatus', 'refreshCodebuddyCnIdeStatus', 'refreshJetbrainsStatus', and 'refreshVscodeExtStatus'. Either include them or remove the dependency array  react-hooks/exhaustive-deps
+
+D:\wb-shift-r13\p5-qa\src\pages\settings\auto-checkin-card.tsx
+  58:6  warning  React Hook useEffect has a missing dependency: 'loadConfig'. Either include it or remove the dependency array  react-hooks/exhaustive-deps
+
+D:\wb-shift-r13\p5-qa\src\pages\settings\auto-rotate-card.tsx
+  41:6  warning  React Hook useEffect has a missing dependency: 'loadConfig'. Either include it or remove the dependency array  react-hooks/exhaustive-deps
+
+✖ 9 problems (0 errors, 9 warnings)
+

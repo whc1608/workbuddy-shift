@@ -100,6 +100,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/sessions/account", get(api_account_sessions))
         .route("/api/sessions/copy", post(api_copy_sessions))
         .route("/api/sessions/copy-cross", post(api_copy_sessions_cross))
+        .route("/api/sessions/copy-preview", post(api_session_copy_preview))
         .route(
             "/api/session-links/preview",
             post(api_session_links_preview),
@@ -157,6 +158,24 @@ pub fn router(state: SharedState) -> Router {
             post(api_prune_session_groups),
         )
         .route("/api/session-links/repair", post(api_repair_session_links))
+        // issue #58：旧版关联导入。检测是 GET（只读、启动时就会问一次），
+        // 预览与落盘是 POST（落盘必须带明确的确认参数）。
+        .route(
+            "/api/session-links/legacy-import",
+            get(api_legacy_link_import_status),
+        )
+        .route(
+            "/api/session-links/legacy-import/preview",
+            post(api_legacy_link_import_preview),
+        )
+        .route(
+            "/api/session-links/legacy-import/apply",
+            post(api_legacy_link_import_apply),
+        )
+        .route(
+            "/api/session-links/legacy-import/dismiss",
+            post(api_legacy_link_import_dismiss),
+        )
         .route(
             "/api/session-groups/copy-linked",
             post(api_copy_linked_sessions),

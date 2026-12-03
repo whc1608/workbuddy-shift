@@ -1,0 +1,545 @@
+{
+  "attributes": 2017,
+  "collected": 1973,
+  "missingCount": 40,
+  "missing": [
+    {
+      "file": "src\\modules\\codebuddy_cli\\tests\\fixtures.rs",
+      "line": 168,
+      "fnLine": 169,
+      "name": "unreadable_sessions_dir_is_reported_as_no_session",
+      "block": [
+        "#[cfg(unix)]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\codebuddy_cn_ide\\tests\\switch.rs",
+      "line": 151,
+      "fnLine": 152,
+      "name": "linux_exec_program_drops_field_codes_and_env_prefix",
+      "block": [
+        "#[cfg(not(any(target_os = \"macos\", target_os = \"windows\")))]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\codebuddy_cn_ide\\tests\\switch.rs",
+      "line": 168,
+      "fnLine": 169,
+      "name": "linux_desktop_entry_resolves_cn_and_skips_lookalikes",
+      "block": [
+        "#[cfg(not(any(target_os = \"macos\", target_os = \"windows\")))]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\codebuddy_cn_ide\\tests\\switch.rs",
+      "line": 220,
+      "fnLine": 221,
+      "name": "linux_finds_installed_cn_executable_from_desktop_entry",
+      "block": [
+        "#[cfg(not(any(target_os = \"macos\", target_os = \"windows\")))]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\codebuddy_cn_ide\\tests\\switch.rs",
+      "line": 244,
+      "fnLine": 245,
+      "name": "macos_cn_pattern_fallback_does_not_match_international_codebuddy",
+      "block": [
+        "#[cfg(target_os = \"macos\")]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\codebuddy_cn_ide\\tests\\switch.rs",
+      "line": 274,
+      "fnLine": 275,
+      "name": "macos_cn_ps_filter_excludes_self_and_international",
+      "block": [
+        "#[cfg(target_os = \"macos\")]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\codebuddy_ide\\tests\\switch.rs",
+      "line": 127,
+      "fnLine": 128,
+      "name": "macos_ide_pattern_fallback_does_not_match_international_codebuddy",
+      "block": [
+        "#[cfg(target_os = \"macos\")]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\codebuddy_ide\\tests\\switch.rs",
+      "line": 158,
+      "fnLine": 159,
+      "name": "macos_ide_ps_filter_excludes_self_and_cn",
+      "block": [
+        "#[cfg(target_os = \"macos\")]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\error_log.rs",
+      "line": 252,
+      "fnLine": 253,
+      "name": "error_log_silently_degrades_when_the_target_is_read_only",
+      "block": [
+        "#[cfg(unix)]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\linux_keyring.rs",
+      "line": 115,
+      "fnLine": 116,
+      "name": "missing_application_returns_none",
+      "block": [
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\process\\macos.rs",
+      "line": 501,
+      "fnLine": 502,
+      "name": "macos_parse_ps_row_extracts_pid_and_args",
+      "block": [
+        "#[cfg(target_os = \"macos\")]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\process\\macos.rs",
+      "line": 521,
+      "fnLine": 522,
+      "name": "macos_pattern_fallback_selection",
+      "block": [
+        "#[cfg(target_os = \"macos\")]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\process\\macos.rs",
+      "line": 563,
+      "fnLine": 564,
+      "name": "macos_patterns_never_cross_match",
+      "block": [
+        "#[cfg(target_os = \"macos\")]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\process\\macos.rs",
+      "line": 606,
+      "fnLine": 607,
+      "name": "macos_ps_filter_matches_case_sensitively_and_excludes_self",
+      "block": [
+        "#[cfg(target_os = \"macos\")]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\process\\macos.rs",
+      "line": 627,
+      "fnLine": 628,
+      "name": "macos_bundle_filter_keeps_bundle_daemons_and_drops_self",
+      "block": [
+        "#[cfg(target_os = \"macos\")]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\process\\macos.rs",
+      "line": 646,
+      "fnLine": 647,
+      "name": "macos_extract_app_bundle_from_args",
+      "block": [
+        "#[cfg(target_os = \"macos\")]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\process\\macos.rs",
+      "line": 663,
+      "fnLine": 664,
+      "name": "macos_app_bundle_candidates_order",
+      "block": [
+        "#[cfg(target_os = \"macos\")]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\process\\macos.rs",
+      "line": 693,
+      "fnLine": 694,
+      "name": "macos_is_app_bundle_requires_dir_with_info_plist",
+      "block": [
+        "#[cfg(target_os = \"macos\")]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\rate_limit_hook\\tests\\install.rs",
+      "line": 151,
+      "fnLine": 152,
+      "name": "generated_script_appends_the_payload_and_returns_empty_object",
+      "block": [
+        "#[cfg(unix)]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\rate_limit_hook\\tests\\install.rs",
+      "line": 196,
+      "fnLine": 197,
+      "name": "install_is_idempotent_for_awkward_paths_and_the_script_writes_events",
+      "block": [
+        "#[cfg(unix)]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\session\\tests\\copy.rs",
+      "line": 120,
+      "fnLine": 121,
+      "name": "cleanup_protects_business_success_when_transaction_path_is_symlinked",
+      "block": [
+        "#[cfg(unix)]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\session\\tests\\copy.rs",
+      "line": 607,
+      "fnLine": 608,
+      "name": "link_commit_failure_keeps_pending_then_recovers_with_same_uuid",
+      "block": [
+        "#[cfg(unix)]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\session\\tests\\copy.rs",
+      "line": 667,
+      "fnLine": 668,
+      "name": "body_write_failure_reports_error_without_db_row",
+      "block": [
+        "#[cfg(unix)]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\session\\tests\\exec.rs",
+      "line": 603,
+      "fnLine": 604,
+      "name": "sync_body_write_failure_keeps_pending_then_recovers",
+      "block": [
+        "#[cfg(unix)]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\session_backup\\tests\\backup.rs",
+      "line": 247,
+      "fnLine": 248,
+      "name": "symlinked_transaction_dir_is_preserved",
+      "block": [
+        "#[cfg(unix)]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\session_backup\\tests\\backup.rs",
+      "line": 268,
+      "fnLine": 269,
+      "name": "permission_failure_keeps_record_for_retry",
+      "block": [
+        "#[cfg(unix)]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\session_backup\\tests\\cleanup.rs",
+      "line": 185,
+      "fnLine": 186,
+      "name": "ancestor_symlink_under_store_root_is_rejected",
+      "block": [
+        "#[cfg(unix)]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\session_link\\tests\\link_store.rs",
+      "line": 64,
+      "fnLine": 65,
+      "name": "store_permission_denied_is_unavailable",
+      "block": [
+        "#[cfg(unix)]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\vscode_cn_inject\\tests\\inject.rs",
+      "line": 82,
+      "fnLine": 83,
+      "name": "cbc_roundtrip_with_known_password",
+      "block": [
+        "#[cfg(not(target_os = \"windows\"))]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\vscode_cn_inject\\tests\\inject.rs",
+      "line": 232,
+      "fnLine": 233,
+      "name": "linux_v11_secret_is_readable_when_keyring_has_password",
+      "block": [
+        "#[cfg(target_os = \"linux\")]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\vscode_cn_inject\\tests\\inject.rs",
+      "line": 252,
+      "fnLine": 253,
+      "name": "linux_inject_then_read_roundtrip",
+      "block": [
+        "#[cfg(target_os = \"linux\")]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\vscode_ext\\tests\\switch.rs",
+      "line": 212,
+      "fnLine": 213,
+      "name": "macos_code_bundle_is_recovered_from_main_args",
+      "block": [
+        "#[cfg(target_os = \"macos\")]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "src\\modules\\vscode_ext\\tests\\switch.rs",
+      "line": 238,
+      "fnLine": 239,
+      "name": "macos_code_main_patterns_match_code_not_variants",
+      "block": [
+        "#[cfg(target_os = \"macos\")]",
+        "#[test]"
+      ]
+    },
+    {
+      "file": "tests\\cli_auth_sync_e2e.rs",
+      "line": 118,
+      "fnLine": 120,
+      "name": "freshly_refreshed_store_reports_sync_in_progress_not_pending",
+      "block": [
+        "#[test]"
+      ]
+    },
+    {
+      "file": "tests\\cli_auth_sync_e2e.rs",
+      "line": 145,
+      "fnLine": 147,
+      "name": "long_stale_store_still_reports_sync_pending",
+      "block": [
+        "#[test]"
+      ]
+    },
+    {
+      "file": "tests\\cli_auth_sync_e2e.rs",
+      "line": 172,
+      "fnLine": 174,
+      "name": "consistent_token_reports_no_sync_state",
+      "block": [
+        "#[test]"
+      ]
+    },
+    {
+      "file": "tests\\cli_auth_sync_e2e.rs",
+      "line": 208,
+      "fnLine": 210,
+      "name": "orphaned_settings_token_is_healed_by_sync",
+      "block": [
+        "#[test]"
+      ]
+    },
+    {
+      "file": "tests\\cli_auth_sync_e2e.rs",
+      "line": 249,
+      "fnLine": 251,
+      "name": "sync_must_not_clobber_another_accounts_token",
+      "block": [
+        "#[test]"
+      ]
+    },
+    {
+      "file": "tests\\encrypted_export_sandbox.rs",
+      "line": 104,
+      "fnLine": 105,
+      "name": "wrong_password_import_leaves_accounts_file_byte_identical",
+      "block": [
+        "#[test]"
+      ]
+    },
+    {
+      "file": "tests\\token_stats_sandbox.rs",
+      "line": 76,
+      "fnLine": 77,
+      "name": "statistics_only_scan_the_sandbox_home",
+      "block": [
+        "#[test]"
+      ]
+    }
+  ],
+  "duplicatedNames": [
+    {
+      "name": "envelope_credentials_short_circuit_before_request",
+      "occurrences": [
+        "src\\modules\\checkin\\tests\\fixtures.rs:3",
+        "src\\modules\\credits\\tests\\fixtures.rs:3",
+        "src\\modules\\travel\\tests\\cycle.rs:3"
+      ]
+    },
+    {
+      "name": "session_json_includes_uid_plus_token",
+      "occurrences": [
+        "src\\modules\\codebuddy_cn_ide\\tests\\switch.rs:1",
+        "src\\modules\\codebuddy_ide\\tests\\switch.rs:1"
+      ]
+    },
+    {
+      "name": "parse_token_from_uid_plus_form",
+      "occurrences": [
+        "src\\modules\\codebuddy_cn_ide\\tests\\switch.rs:20",
+        "src\\modules\\codebuddy_ide\\tests\\switch.rs:20"
+      ]
+    },
+    {
+      "name": "parse_token_from_session_json",
+      "occurrences": [
+        "src\\modules\\codebuddy_cn_ide\\tests\\switch.rs:27",
+        "src\\modules\\codebuddy_ide\\tests\\switch.rs:27"
+      ]
+    },
+    {
+      "name": "secret_key_helper_reexported_path",
+      "occurrences": [
+        "src\\modules\\codebuddy_cn_ide\\tests\\switch.rs:35",
+        "src\\modules\\codebuddy_ide\\tests\\switch.rs:35"
+      ]
+    },
+    {
+      "name": "preview_reports_missing_store",
+      "occurrences": [
+        "src\\modules\\codebuddy_ide_session_sync\\tests\\sync.rs:419",
+        "src\\modules\\vscode_session_sync\\tests\\sync.rs:144"
+      ]
+    },
+    {
+      "name": "sync_skips_when_target_changed_after_preview_even_with_overwrite",
+      "occurrences": [
+        "src\\modules\\session\\tests\\sync.rs:638",
+        "src\\modules\\vscode_session_sync\\tests\\overwrite.rs:233"
+      ]
+    },
+    {
+      "name": "state_db_path_ends_with_state_vscdb",
+      "occurrences": [
+        "src\\modules\\vscode_cn_inject\\tests\\inject.rs:72",
+        "src\\modules\\vscode_ext\\tests\\switch.rs:192"
+      ]
+    },
+    {
+      "name": "index_written_before_baseline_commit_settles_identical",
+      "occurrences": [
+        "src\\modules\\vscode_session_sync\\tests\\exec.rs:3",
+        "src\\modules\\vscode_session_sync\\tests\\restore.rs:3"
+      ]
+    },
+    {
+      "name": "already_applied_does_not_rewrite_existing_message_files",
+      "occurrences": [
+        "src\\modules\\vscode_session_sync\\tests\\exec.rs:69",
+        "src\\modules\\vscode_session_sync\\tests\\restore.rs:69"
+      ]
+    },
+    {
+      "name": "restore_dir_reports_failure_with_backup_path",
+      "occurrences": [
+        "src\\modules\\vscode_session_sync\\tests\\exec.rs:120",
+        "src\\modules\\vscode_session_sync\\tests\\restore.rs:120"
+      ]
+    },
+    {
+      "name": "rollback_index_reports_failure_with_backup_path",
+      "occurrences": [
+        "src\\modules\\vscode_session_sync\\tests\\exec.rs:202",
+        "src\\modules\\vscode_session_sync\\tests\\restore.rs:204"
+      ]
+    }
+  ],
+  "collectedDuplicates": [
+    {
+      "name": "envelope_credentials_short_circuit_before_request",
+      "fulls": [
+        "modules::checkin::tests::envelope_credentials_short_circuit_before_request",
+        "modules::credits::tests::envelope_credentials_short_circuit_before_request",
+        "modules::travel::tests::envelope_credentials_short_circuit_before_request"
+      ]
+    },
+    {
+      "name": "parse_token_from_session_json",
+      "fulls": [
+        "modules::codebuddy_cn_ide::tests::parse_token_from_session_json",
+        "modules::codebuddy_ide::tests::parse_token_from_session_json"
+      ]
+    },
+    {
+      "name": "parse_token_from_uid_plus_form",
+      "fulls": [
+        "modules::codebuddy_cn_ide::tests::parse_token_from_uid_plus_form",
+        "modules::codebuddy_ide::tests::parse_token_from_uid_plus_form"
+      ]
+    },
+    {
+      "name": "secret_key_helper_reexported_path",
+      "fulls": [
+        "modules::codebuddy_cn_ide::tests::secret_key_helper_reexported_path",
+        "modules::codebuddy_ide::tests::secret_key_helper_reexported_path"
+      ]
+    },
+    {
+      "name": "session_json_includes_uid_plus_token",
+      "fulls": [
+        "modules::codebuddy_cn_ide::tests::session_json_includes_uid_plus_token",
+        "modules::codebuddy_ide::tests::session_json_includes_uid_plus_token"
+      ]
+    },
+    {
+      "name": "preview_reports_missing_store",
+      "fulls": [
+        "modules::codebuddy_ide_session_sync::tests::preview_reports_missing_store",
+        "modules::vscode_session_sync::tests::preview_reports_missing_store"
+      ]
+    },
+    {
+      "name": "sync_skips_when_target_changed_after_preview_even_with_overwrite",
+      "fulls": [
+        "modules::session::tests::sync_skips_when_target_changed_after_preview_even_with_overwrite",
+        "modules::vscode_session_sync::tests::sync_skips_when_target_changed_after_preview_even_with_overwrite"
+      ]
+    },
+    {
+      "name": "state_db_path_ends_with_state_vscdb",
+      "fulls": [
+        "modules::vscode_cn_inject::tests::state_db_path_ends_with_state_vscdb",
+        "modules::vscode_ext::tests::state_db_path_ends_with_state_vscdb"
+      ]
+    }
+  ]
+}

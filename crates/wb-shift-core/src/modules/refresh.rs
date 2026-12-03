@@ -21,9 +21,11 @@
 //!
 //! # 3. 当前账号不再被「抢刷」（T01）
 //!
-//! 保活默认无条件刷新全部账号（见 [`run_keepalive_cycle`]），而官方客户端与本工具共用
-//! 同一份 refresh token：客户端刚续期过，本工具再用**账号库里的旧令牌**去刷新，服务端会
-//! 把客户端手里的新令牌轮换掉——用户看到的现象是「客户端突然掉登录」。
+//! 保活与官方客户端共用同一份 refresh token（现在只处理「到阈值 + 分片命中 + 3 天兜底」的
+//! 账号，见 [`run_keepalive_cycle`] 与 `keepalive_should_process`：出厂 7 天阈值、7 个分片、
+//! 请求带抖动，`keepalive_days = 0` 表示**关闭**后台主动保活）：客户端刚续期过，本工具再用
+//! **账号库里的旧令牌**去刷新，服务端会把客户端手里的新令牌轮换掉——用户看到的现象是
+//! 「客户端突然掉登录」。
 //!
 //! 因此 [`refresh_account_token`] 在**抢到 `credentials.lock` 之后、构造请求之前**重读
 //! 官方认证文件（live）并三选一（判定见 [`decide_live_action`]）：
@@ -105,8 +107,13 @@ use crate::modules::credential_events::{
 };
 use crate::modules::variant::WbVariant;
 
+// `Ordering` 在生产路径也要用（抖动开关是运行期原子量），因此提到无 cfg 的 import 里；
+// 单测那边只额外要 `AtomicUsize`（请求计数器）。
+use std::sync::atomic::Ordering;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 
 static KEEPALIVE_RUNNING: AtomicBool = AtomicBool::new(false);
 static RELOGIN_SWEEP_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -162,6 +169,9 @@ const REFRESH_OUTCOME_SKIPPED_AT_REST: &str = "skipped_at_rest";
 ///
 /// - `adopted`：采用 live 快照，没发请求；
 /// - `refreshed`：走完了刷新路径（成功与否看标记字段）；
+/// - `persist_failed`：续期成功、但新凭据**没写进账号库**（有界重试后仍失败）。
+///   此时 `refresh_failed_at` / `refresh_failed_reason` 会给出可操作文案，**不计成功**，
+///   也不写 `needs_relogin`（不是账号失效，是本地写不进去，issue #202）；
 /// - `kept_plaintext`：live 是信封、库内明文仍可用，保留明文（R6-01）；
 /// - `skipped_encrypted`：凭据是信封且不该刷新（R6-01 / R6-02）；
 /// - `skipped_live_unreadable`：live 文件存在但读不出来（可能在写）；
@@ -297,6 +307,18 @@ fn response_code(resp: &Value) -> Option<i64> {
                 })
             })
         })
+}
+
+/// 从响应里取「相对秒数」（`expiresIn` / `refreshExpiresIn`）：只认正数。
+///
+/// 兼容数字与数字字符串（网关偶发把数字写成字符串，判据与 [`response_code`] 同源）。
+/// `0` / 负数一律视为「没给」：把它们换算成「现在 + 0 秒」等于当场过期，比缺字段更糟。
+fn positive_seconds(value: Option<&Value>) -> Option<i64> {
+    let value = value?;
+    let secs = value
+        .as_i64()
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))?;
+    (secs > 0).then_some(secs)
 }
 
 /// 把响应里所有可读的错误文案拼成一段（`message` / `msg` / `data.*`）。
@@ -1180,6 +1202,297 @@ fn reconcile_with_stored_account(
     StoredReconcile::Proceed(base)
 }
 
+// ---------------------------------------------------------------------------
+// 续期成功门槛与写回新鲜度（issue #202 家族，T1）
+//
+// 四件事在同一段临界区里，必须一起看：
+// 1. **成功 = 新凭据成功落盘**：服务端一旦轮换 refresh token，本地没写成功就等于把账号
+//    写坏（下次拿已消耗的旧 RT 去刷 → 直接 `needs_relogin`）。因此落盘要有界重试，
+//    失败时保留进程内新凭据、给可操作诊断，且**不计成功**。
+// 2. **写回前核对代次**：保活可能在读快照之后挂很久，期间用户用官方 OAuth 重登了同一
+//    UID；旧任务随后整条写回会把新登录态盖掉。写回前重读盘上记录比指纹，不一致就放弃。
+// 3. **传输结果未知不算失败**：`code == -1` 时服务端可能已经轮换，先对账再定性。
+// 4. 刷新期限的优先级与 `norm_ts(0)` 的修正见 `apply_refresh_response`。
+// ---------------------------------------------------------------------------
+
+/// 账号库写入的重试次数上限（含首次尝试）。
+///
+/// 有界是硬要求：账号库写入失败多半是磁盘满/权限/杀软占用，无限重试会把持锁窗口
+/// （最长 30s 的网络请求之外）继续拉长，用户点切号会一直拿到 busy。3 次足够吃掉
+/// 「杀软瞬时占用」这类几毫秒的抖动。
+const PERSIST_ATTEMPTS: usize = 3;
+
+/// 两次落盘重试之间的等待（毫秒）。
+const PERSIST_RETRY_DELAY_MS: u64 = 40;
+
+/// 落盘失败的后续动作说明：明确「凭据没丢、会自动重试、该查什么」。
+const PERSIST_FAILURE_HINT: &str =
+    "本次新凭据已保留在内存，稍后自动重试；请检查磁盘空间与账号库文件权限";
+
+/// 本次续期成功、但新凭据**没有**成功落盘（内存里留着，等待下一次重试）。
+///
+/// 取值与凭据事件的 action **同名**（[`credential_events::ACTION_PERSIST_FAILED`]，见该模块
+/// 「两套词表不许各漂各的」的契约）：宿主/保活据此**不计成功**（`refresh_failed_at` 同时会
+/// 被写上，走既有「暂时失败」展示通道），诊断包按同一取值给出「未计入成功」的次数。
+const REFRESH_OUTCOME_PERSIST_FAILED: &str = credential_events::ACTION_PERSIST_FAILED;
+
+/// 账号凭据的「代次指纹」：身份 + 档位 + 一对令牌。
+///
+/// 为什么用这三项而不是新造一个 `generation` 字段：账号库的持久化键属于稳定契约
+/// （`docs/ARCHITECTURE.md` 的「数据存储」），为了识别代次加字段等于改变用户数据格式。
+/// 现成字段已经足够：换号会改 `uid`，换档位会改 `variant`，而任何一次续期/重登都必然
+/// 改 `access_token`（服务端每次轮换）。三者任一不同就说明「盘上是另一代凭据」。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CredentialFingerprint {
+    uid: String,
+    variant: String,
+    access_token: String,
+    refresh_token: String,
+}
+
+/// token 的文本形态：字符串原样取，加密信封等对象用 JSON 串（仅用于比较，不落盘）。
+fn credential_token_text(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
+}
+
+fn credential_fingerprint(account: &Value) -> CredentialFingerprint {
+    CredentialFingerprint {
+        uid: account
+            .get("uid")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        variant: crate::modules::account::variant_of(account)
+            .as_str()
+            .to_string(),
+        access_token: credential_token_text(account.get("access_token")),
+        refresh_token: credential_token_text(account.get("refresh_token")),
+    }
+}
+
+/// 「已拿到、但还没写进账号库」的新凭据（issue #202 第 1 条 ①）。
+///
+/// 只在落盘失败后存在，进程退出即消失（不落盘、不进诊断协议）。
+#[derive(Debug, Clone)]
+struct PendingCredentials {
+    /// 本次续期**已消耗掉**的那个 refresh token。
+    ///
+    /// 这是缓存的失效条件：调用方手里的 RT 只有还等于这个值，才说明「他拿的是旧一代」，
+    /// 才允许用缓存里的新凭据替换；一旦有人（用户重登 / 另一次刷新）写入了别的值，
+    /// 值就对不上，缓存自然失效 —— 不会把过期凭据塞回新登录态。
+    consumed_refresh_token: String,
+    access_token: Value,
+    refresh_token: Option<Value>,
+    expires_at: Option<i64>,
+    refreshed_at: Option<i64>,
+    refresh_expires_at: Option<i64>,
+}
+
+/// 进程内「已拿到但没落盘」的凭据，键是账号身份（`id` 优先、回退 `uid`）。
+static PENDING_CREDENTIALS: OnceLock<Mutex<HashMap<String, PendingCredentials>>> = OnceLock::new();
+
+/// 取进程内待落盘缓存的锁。
+///
+/// 用 `locks::recover` 是允许的那一类（可重建缓存）：临界区里只做 `HashMap` 的插入/删除，
+/// 值可以整条重算，中毒后取回内部值继续不会读到「写了一半」的业务状态；
+/// 而且**绝不在持锁期间 await**（所有调用都在同步块里取完就放）。
+fn pending_credentials_store() -> MutexGuard<'static, HashMap<String, PendingCredentials>> {
+    crate::modules::locks::recover(PENDING_CREDENTIALS.get_or_init(|| Mutex::new(HashMap::new())))
+}
+
+/// 记下本次续期拿到的凭据（落盘成功前先存，保证后续调用一定能读到新一代）。
+fn remember_pending_credentials(identity: &str, consumed_refresh_token: &str, account: &Value) {
+    let pending = PendingCredentials {
+        consumed_refresh_token: consumed_refresh_token.to_string(),
+        access_token: account.get("access_token").cloned().unwrap_or(Value::Null),
+        refresh_token: account.get("refresh_token").cloned(),
+        expires_at: account.get("expiresAt").and_then(Value::as_i64),
+        refreshed_at: account.get("refreshedAt").and_then(Value::as_i64),
+        refresh_expires_at: account.get("refreshExpiresAt").and_then(Value::as_i64),
+    };
+    pending_credentials_store().insert(identity.to_string(), pending);
+}
+
+/// 丢弃待落盘缓存（落盘成功、或盘上已换成另一代时调用）。
+fn forget_pending_credentials(identity: &str) {
+    pending_credentials_store().remove(identity);
+}
+
+/// 丢弃某账号的进程内待落盘凭据（登录态被**整代**替换时调用，如原位重登）。
+///
+/// 为什么需要显式清理：落盘失败留下的那一代只有在「调用方手里的 RT 仍是那次被消耗的值」
+/// 时才会被 [`overlay_pending_credentials`] 采用，重登后新 RT 必然不等于它，缓存理论上
+/// 会自己失效。但用户刚重新登录、盘上已经是全新一代，把一个注定不会被采用的缓存留在
+/// 进程里，只会在下次排查「这个账号到底用哪一代令牌」时多出一条无法解释的状态。
+///
+/// 按账号身份（`id` 优先、回退 `uid`，与缓存键同口径）整体删除；没有缓存时是空操作。
+pub fn discard_pending_credentials(account: &Value) {
+    if let Some(identity) = account_identity(account) {
+        forget_pending_credentials(&identity);
+    }
+}
+
+/// 若调用方手里的 RT 仍是「已被消耗」的那一个，用进程内新凭据替换（返回是否替换过）。
+///
+/// 三个分支必须分清：
+/// - RT 等于 `consumed_refresh_token` → **替换**（调用方拿的是旧一代）；
+/// - RT 已经等于缓存里的新 RT → 什么都不做（缓存还有用：下一次落盘要用它）；
+/// - 其它值 → 缓存**失效**并删除（盘上/调用方已有更新的一代，留着只会将来误覆盖）。
+fn overlay_pending_credentials(account: &mut Value) -> bool {
+    let Some(identity) = account_identity(account) else {
+        return false;
+    };
+    let current_rt = account
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let pending = {
+        let store = pending_credentials_store();
+        match store.get(&identity) {
+            Some(pending) => pending.clone(),
+            None => return false,
+        }
+    };
+    if current_rt != pending.consumed_refresh_token {
+        let already_new = pending
+            .refresh_token
+            .as_ref()
+            .and_then(Value::as_str)
+            .is_some_and(|rt| rt == current_rt);
+        if !already_new {
+            eprintln!("[refresh] 丢弃进程内待落盘凭据：账号已是更新的一代");
+            forget_pending_credentials(&identity);
+        }
+        return false;
+    }
+    if !pending.access_token.is_null() {
+        account["access_token"] = pending.access_token;
+    }
+    if let Some(refresh_token) = pending.refresh_token {
+        account["refresh_token"] = refresh_token;
+    }
+    if let Some(expires_at) = pending.expires_at {
+        account["expiresAt"] = json!(expires_at);
+    }
+    if let Some(refreshed_at) = pending.refreshed_at {
+        account["refreshedAt"] = json!(refreshed_at);
+    }
+    if let Some(refresh_expires_at) = pending.refresh_expires_at {
+        account["refreshExpiresAt"] = json!(refresh_expires_at);
+    }
+    eprintln!("[refresh] 采用进程内待落盘的新凭据（上一次落盘失败，本次继续重试）");
+    true
+}
+
+/// 带界重试的账号库写入：`Ok(())` 表示盘上**确实**已经是这份记录。
+async fn persist_account_bounded(account: &Value) -> std::io::Result<()> {
+    let mut last_error: Option<std::io::Error> = None;
+    for attempt in 1..=PERSIST_ATTEMPTS {
+        match upsert_account(account) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                eprintln!(
+                    "[refresh] 账号库写入失败（第 {attempt}/{PERSIST_ATTEMPTS} 次）：{error}"
+                );
+                last_error = Some(error);
+                if attempt < PERSIST_ATTEMPTS {
+                    tokio::time::sleep(std::time::Duration::from_millis(PERSIST_RETRY_DELAY_MS))
+                        .await;
+                }
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| std::io::Error::other("账号库写入失败")))
+}
+
+/// 锁内写回的结论。
+#[derive(Debug)]
+enum WriteBack {
+    /// 本次结果已落盘。
+    Persisted,
+    /// 盘上凭据已是另一代：放弃凭据写回，保留现状（一个字节都不写）。
+    Stale,
+    /// 有界重试后仍然写不进去。
+    Failed(std::io::Error),
+}
+
+/// 锁内「核对代次 + 写回」的唯一入口（issue #202 第 1 条 ② / 第 2 条）。
+///
+/// `baseline` 是**进入临界区那一刻**盘上的指纹（`None` = 当时盘上还没有这条记录）。
+/// 写回前重读一次：指纹变了说明期间有人写入了新一代（用户用官方 OAuth 重登同一 UID /
+/// 另一次刷新成功），此时：
+///
+/// - **凭据字段一律不写**——写下去就是拿旧快照覆盖刚重登的登录态；
+/// - **`needs_relogin` 也不写**——那条结论是对「已被顶掉的那一代」做出的，扣到新登录态上
+///   会让用户刚登完就看到「登录已失效」；
+/// - 只记一行诊断日志，盘上一个字节都不动。
+async fn persist_refresh_result(
+    identity: Option<&str>,
+    baseline: Option<&CredentialFingerprint>,
+    updated: &Value,
+) -> WriteBack {
+    if let (Some(identity), Some(baseline)) = (identity, baseline) {
+        if let Some(current) = crate::modules::account::find_account(identity) {
+            if credential_fingerprint(&current) != *baseline {
+                eprintln!(
+                    "[refresh] 放弃写回：盘上凭据已是另一代（UID/档位/令牌指纹与本次基线不一致），保留现状"
+                );
+                return WriteBack::Stale;
+            }
+        }
+    }
+    match persist_account_bounded(updated).await {
+        Ok(()) => WriteBack::Persisted,
+        Err(error) => WriteBack::Failed(error),
+    }
+}
+
+/// 传输结果未知（`code == -1`）时的本地对账（issue #202 第 4 条）。
+///
+/// 请求可能已经到达服务端并轮换了 refresh token，「确定失败」是错误结论（会在界面上
+/// 显示成账号有问题）。这里只用**本地事实**判断「是否已经出现新一代凭据」，不再发请求：
+///
+/// - 盘上记录的指纹与基线不同 → 已出现新一代（重登 / 另一次刷新成功），采信它；
+/// - 官方登录态（live 认证文件）比库内更新 → 回填后落盘。
+///
+/// 返回 `(账号, 是否需要落盘)`；`None` = 本地没有任何新代次的证据 → 按暂时失败处理。
+fn reconcile_transport_unknown(
+    account: &Value,
+    baseline: Option<&CredentialFingerprint>,
+) -> Option<(Value, bool)> {
+    let stored = account_identity(account)
+        .as_deref()
+        .and_then(crate::modules::account::find_account);
+    if let Some(current) = stored {
+        let newer = match baseline {
+            Some(baseline) => credential_fingerprint(&current) != *baseline,
+            // 进临界区时盘上还没有记录，现在有了：期间确实有人写入了新一代。
+            None => true,
+        };
+        if newer {
+            return Some((current, false));
+        }
+    }
+    match decide_live_action(account, crate::modules::account::variant_of(account)) {
+        LiveAction::Adopt(credentials) => {
+            let mut next = account.clone();
+            apply_live_credentials(&mut next, &credentials);
+            Some((next, true))
+        }
+        _ => None,
+    }
+}
+
+/// 落盘失败的用户可见文案（走既有 `refresh_failed_reason` 通道，不新造协议）。
+fn persist_failure_message(error: &std::io::Error) -> String {
+    format!("续期成功但账号库写入失败（{error}），{PERSIST_FAILURE_HINT}")
+}
+
 /// 刷新单账号 token（POST /v2/plugin/auth/token/refresh），成功则落盘并返回新账号。
 ///
 /// 失败按 [`classify_refresh_failure`] 分级：
@@ -1226,6 +1539,10 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
     if has_envelope_credential(&account) {
         return skip_encrypted_credential(account);
     }
+    // ⓪'' 上一次续期成功但落盘失败时留在进程内的新凭据（issue #202）：必须在**读 RT 之前**
+    // 换上，否则同一账号的后续调用会拿着服务端已消耗的旧 RT 再刷一次，把账号刷成
+    // `needs_relogin`。缓存只在「调用方手里的 RT 仍是那次被消耗的值」时生效。
+    overlay_pending_credentials(&mut account);
     // 同账号进程内互斥：让同进程并发刷新排队，后进者在锁内通过 `accounts.json` 对账直接 adopt。
     let account_id = account_identity(&account);
     let _account_lock = match account_id.as_deref() {
@@ -1280,6 +1597,17 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
         //    不是把整份账号库覆盖成手里的旧快照，因此不会像主路径那样用过期快照盖掉别人的写入。
         // 主路径（下面抢锁那段）之所以必须持锁，是因为它中间要 await 一次会轮换令牌的 HTTP 请求。
         // 走到这里已经排除了信封（上面 ⓪'），所以这条标记是真的「RT 被删/被吊销」。
+        //
+        // 这里**故意不调用** [`forget_pending_credentials`]（5 条落盘路径中不删缓存的两处之一，
+        // 另一处是上面的 `LiveAction::Adopt` 分支）。为什么不删：紧跟着的 `upsert_account` 是
+        // `let _ =`，写盘失败会被吞掉；此时盘上仍是「上一代凭据 + 没有标记」的样子，而进程内
+        // 那条 pending 凭据是上一次刷新**已拿到**的新一代副本。删掉它等于把这一代彻底丢了，
+        // 下一次调用只能拿盘上那条早被服务端轮换掉的 refresh_token 去刷 —— 精确复现 issue #202。
+        //
+        // 什么时候会被清（三条路，都有人主动收尾，不需要在这里兜底）：
+        // ① 下一次成功落盘：`WriteBack::Persisted`、或 `code == -1` 对账后 `persist_account_bounded` 成功；
+        // ② 发现盘上已是另一代：`WriteBack::Stale`，或 `overlay_pending_credentials` 判定缓存失效；
+        // ③ 账号被删除：`account::delete_account` → [`discard_pending_credentials`]。
         mark_relogin_required(&mut account, MISLABELED_RELOGIN_REASONS[0].to_string());
         let _ = upsert_account(&account);
         credential_events::record_for_account(
@@ -1301,6 +1629,10 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
     let stored = account_id
         .as_deref()
         .and_then(crate::modules::account::find_account);
+    // 写回基线：进入临界区那一刻盘上的凭据代次（`None` = 当时盘上还没有这条记录）。
+    // `credentials.lock` 只挡住切号与刷新，官方 OAuth 重登并不经过它，因此请求返回后
+    // 盘上可能已经是另一代 —— 写回前必须拿这份基线核对（见 `persist_refresh_result`）。
+    let baseline = stored.as_ref().map(credential_fingerprint);
     match reconcile_with_stored_account(&account, stored, now_ms()) {
         StoredReconcile::SkipEncrypted(s) => {
             drop(lock);
@@ -1346,6 +1678,17 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
     match decide_live_action(&account, crate::modules::account::variant_of(&account)) {
         LiveAction::Adopt(credentials) => {
             apply_live_credentials(&mut account, &credentials);
+            // 这里**故意不调用** [`forget_pending_credentials`]（5 条落盘路径中不删缓存的两处
+            // 之一，另一处是「缺 refresh token 按吊销处理」）。为什么不删：紧跟着的
+            // `upsert_account` 是 `let _ =`，写盘失败会被吞掉；此时盘上还是旧一代，进程内那条
+            // pending 凭据是新凭据的**唯一副本**。删了它，下一次调用就只能拿盘上那条已被服务端
+            // 轮换掉的 refresh_token 去刷 —— 精确复现 issue #202。
+            //
+            // 什么时候会被清（三条路，都有人主动收尾，不需要在这里兜底）：
+            // ① 下一次成功落盘：`WriteBack::Persisted`、或 `code == -1` 对账后
+            //    `persist_account_bounded` 成功；
+            // ② 发现盘上已是另一代：`WriteBack::Stale`，或 `overlay_pending_credentials` 判定失效；
+            // ③ 账号被删除：`account::delete_account` → [`discard_pending_credentials`]。
             let _ = upsert_account(&account);
             // 与刷新成功路径对齐：账号库落盘后把新 access 同步给 CLI settings。
             //
@@ -1406,22 +1749,105 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
     #[cfg(test)]
     REFRESH_HTTP_CALLS.fetch_add(1, Ordering::SeqCst);
     let resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
+
+    // ③' 传输结果未知（`code == -1`）不算失败（issue #202 第 4 条）：请求可能已经到达
+    // 服务端并轮换了 refresh token。先对账，本地已经出现新一代凭据就按「已成功」处理。
+    if response_code(&resp) == Some(-1) {
+        if let Some((mut reconciled, needs_persist)) =
+            reconcile_transport_unknown(&account, baseline.as_ref())
+        {
+            let persisted = if needs_persist {
+                persist_account_bounded(&reconciled).await.is_ok()
+            } else {
+                true
+            };
+            if persisted {
+                if let Some(key) = account_id.as_deref() {
+                    forget_pending_credentials(key);
+                }
+                drop(lock);
+                reconciled[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_ADOPTED);
+                credential_events::record_for_account(&reconciled, ACTION_ADOPTED, REASON_OK);
+                eprintln!(
+                    "[refresh] 传输结果未知，但本地已出现新一代凭据：按已对账处理（不标失败）"
+                );
+                return reconciled;
+            }
+            // 对账到了新凭据却写不进去：保留在内存里继续走正常收尾（下面还会再尝试写回，
+            // 且这条路径绝不会写 `needs_relogin`）。
+            eprintln!("[refresh] 传输结果未知且对账到的凭据没能落盘：按暂时失败处理");
+            account = reconciled;
+        }
+    }
+
     let recovered = apply_refresh_response(&mut account, &resp);
-    let _ = upsert_account(&account);
+    // 成功时先把新凭据放进进程内缓存，再落盘：落盘失败的下一次调用必须拿到这一代，
+    // 不能交出已被服务端消耗的旧 RT（issue #202 第 1 条 ①）。
+    if recovered {
+        if let Some(key) = account_id.as_deref() {
+            remember_pending_credentials(key, &rt, &account);
+        }
+    }
+    // 写回（含代次核对与有界重试）：**落盘成功才算成功**（issue #202 第 1 条 ②）。
+    let write_back =
+        persist_refresh_result(account_id.as_deref(), baseline.as_ref(), &account).await;
+    let persisted = match write_back {
+        WriteBack::Persisted => {
+            if let Some(key) = account_id.as_deref() {
+                forget_pending_credentials(key);
+            }
+            true
+        }
+        WriteBack::Stale => {
+            // 盘上已换成新一代凭据（用户用官方 OAuth 重登了同一 UID）：保留现状，
+            // 手里的旧快照一个字段都不写，并按「已采用盘上新凭据」返回。
+            if let Some(key) = account_id.as_deref() {
+                forget_pending_credentials(key);
+            }
+            drop(lock);
+            let mut adopted = account_id
+                .as_deref()
+                .and_then(crate::modules::account::find_account)
+                .unwrap_or(account);
+            adopted[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_ADOPTED);
+            credential_events::record_for_account(&adopted, ACTION_ADOPTED, REASON_OK);
+            return adopted;
+        }
+        WriteBack::Failed(error) => {
+            if recovered {
+                // 服务端已经轮换、本地没写成功：不能报成功，也不能写 `needs_relogin`
+                // （那不是用户的问题）。用既有「暂时失败」通道给出可操作文案：
+                // 保活/积分页据此显示「稍后重试」，成功计数不加一。
+                account["refresh_failed_at"] = json!(now_ms());
+                account["refresh_failed_reason"] = json!(persist_failure_message(&error));
+                account[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_PERSIST_FAILED);
+                eprintln!(
+                    "[refresh] 续期成功但账号库写入失败（已重试 {PERSIST_ATTEMPTS} 次）：{error}"
+                );
+            }
+            false
+        }
+    };
     // 「是否需要用户处置」由分级函数直接给出，不看标记是否存在：账号可能本来就带着上一次
     // 的标记，用「有没有标记」判断会把一次断网记成 `refresh_failed`。
     let revoked = !recovered && classify_refresh_failure(&resp).marks_relogin();
     // 诊断字段同样在落盘之后插入（生产路径的取值见 `REFRESH_OUTCOME_REFRESHED`）。
-    account[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_REFRESHED);
+    // 落盘失败的那条分支已经写了 `refreshed_persist_failed`，不能覆盖掉。
+    if persisted || !recovered {
+        account[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_REFRESHED);
+    }
     // ③ 账号库已经落盘，临界区到此结束；后面的 CLI 配置同步与凭据无关，不必持锁。
     drop(lock);
     // 凭据事件（R6-01/R6-03 契约）在锁外记：临界区只该覆盖「写凭据」，
     // 不要把另一个文件的读改写也塞进 `credentials.lock`。
-    // - 成功 → `refreshed/ok`；
+    // - 成功 → `refreshed/ok`，**但只在新凭据确实落盘时记**（issue #202：没落盘不算成功，
+    //   否则诊断计数会把「本地没写成功」显示成一切正常）；
     // - **只**给「需要用户处置」的失败记 `refresh_failed/invalid_grant`（吊销）；
     //   断网 / 5xx / 429 这类**暂时**失败**刻意不记**：保活每天都会跑，暂时失败会把
-    //   200 条环形窗口刷满，反而把真正的吊销挤出去（诊断包另有 `[刷新与保活]` 计数）。
-    if recovered {
+    //   200 条环形窗口刷满，反而把真正的吊销挤出去（诊断包另有 `[刷新与保活]` 计数）；
+    // - 续期成功但没落盘 → `persist_failed/account_write_failed`（issue #202）：既不能算
+    //   成功，也不是账号失效，必须单独一档，否则这条故障在诊断包里完全不可见。
+    if recovered && persisted {
         credential_events::record_for_account(&account, ACTION_REFRESHED, REASON_OK);
     } else if revoked {
         credential_events::record_for_account(
@@ -1429,12 +1855,18 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
             ACTION_REFRESH_FAILED,
             REASON_INVALID_GRANT,
         );
+    } else if recovered {
+        credential_events::record_for_account(
+            &account,
+            credential_events::ACTION_PERSIST_FAILED,
+            credential_events::REASON_ACCOUNT_WRITE_FAILED,
+        );
     }
     // Windows 不执行 apiKeyHelper；当前 CLI 账号刷新后同步 settings env。
     // 同步失败不阻断 WorkBuddy 保活；状态接口会根据 settings 与账号库是否
     // 一致显示“待同步”，避免把认证配置错误混入账号数据。
-    // 只在续期成功时同步：暂时失败时 token 没变，同步是纯噪声。
-    if recovered && cfg!(windows) {
+    // 只在续期**成功且已落盘**时同步：暂时失败时 token 没变，同步是纯噪声。
+    if recovered && persisted && cfg!(windows) {
         let _ = crate::modules::codebuddy_cli::sync_windows_env_for_account(
             &account,
             previous_access_token.as_deref(),
@@ -1506,37 +1938,35 @@ fn apply_refresh_response(account: &mut Value, resp: &Value) -> bool {
     {
         account["refresh_token"] = json!(new_rt);
     }
-    // 官方接口只返回相对 expiresIn（秒），需换算为绝对时间戳
-    let new_exp = norm_ts(data.get("expiresAt").or_else(|| data.get("expires_at")));
-    let new_exp = match new_exp {
-        Some(v) => Some(v),
-        None => data
-            .get("expiresIn")
-            .and_then(|v| v.as_i64())
-            .map(|e| now_ms() + e * 1000),
-    };
+    // 官方接口只返回相对 expiresIn（秒），需换算为绝对时间戳。
+    // 优先级：本次响应的绝对 `expiresAt` → 本次响应的相对 `expiresIn` → 保留库内旧值。
+    // `norm_ts` 已把 0 / 负数 / 非法值视为「没给」，因此 `expiresAt: 0` 会正确地
+    // 落到 `expiresIn` 上（issue #202 第 3 条）。
+    let new_exp = norm_ts(data.get("expiresAt").or_else(|| data.get("expires_at")))
+        .or_else(|| positive_seconds(data.get("expiresIn")).map(|secs| now_ms() + secs * 1000));
     if let Some(v) = new_exp {
         account["expiresAt"] = json!(v);
     }
+    // refresh token 的有效期：**本次轮换响应**给的才有效，旧值只是兜底（issue #202 第 3 条）。
+    //
+    // 旧实现的优先级是倒的：先取绝对 `refreshExpiresAt`、取不到就立刻退到 `auth_raw`
+    // 里的旧值，最后才看本次的 `refreshExpiresIn`——于是「响应只给相对有效期」时，
+    // 一个过时的旧绝对时间会把本次有效值顶掉。正确顺序：
+    //   1. 响应绝对 `refreshExpiresAt`（秒/毫秒都认）；
+    //   2. 响应相对 `refreshExpiresIn`（秒）；
+    //   3. 旧值（`auth_raw.refreshExpiresAt` → 账号库现有 `refreshExpiresAt`）。
+    let response_rt_exp = norm_ts(
+        data.get("refreshExpiresAt")
+            .or_else(|| data.get("refresh_expires_at")),
+    )
+    .or_else(|| positive_seconds(data.get("refreshExpiresIn")).map(|secs| now_ms() + secs * 1000));
     let fallback_rt_exp = norm_ts(
         account
             .get("auth_raw")
             .and_then(|a| a.get("refreshExpiresAt")),
-    );
-    let mut new_rt_exp = norm_ts(
-        data.get("refreshExpiresAt")
-            .or_else(|| data.get("refresh_expires_at")),
-    );
-    if new_rt_exp.is_none() {
-        new_rt_exp = fallback_rt_exp;
-    }
-    let new_rt_exp = match new_rt_exp {
-        Some(v) => Some(v),
-        None => data
-            .get("refreshExpiresIn")
-            .and_then(|v| v.as_i64())
-            .map(|e| now_ms() + e * 1000),
-    };
+    )
+    .or_else(|| norm_ts(account.get("refreshExpiresAt")));
+    let new_rt_exp = response_rt_exp.or(fallback_rt_exp);
     if let Some(v) = new_rt_exp {
         account["refreshExpiresAt"] = json!(v);
     }
@@ -1565,6 +1995,10 @@ pub async fn ensure_fresh_token(mut account: Value, cfg: &Value) -> Value {
         account[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_SKIPPED_AT_REST);
         return account;
     }
+    // 上一次续期成功但落盘失败时留在进程内的新凭据（issue #202）：必须在**过期判定之前**
+    // 换上。否则 stale 判定读到的是盘上那份旧 expiresAt，可能判成「还新鲜」直接把旧 RT
+    // 交回调用方——而那个 RT 已被服务端消耗。
+    overlay_pending_credentials(&mut account);
     let now = now_ms();
     if let Some(stored) = account_identity(&account)
         .as_deref()
@@ -1656,12 +2090,254 @@ fn should_spawn_verify(stale: bool, has_rt: bool, marked: bool) -> bool {
     !stale && has_rt && marked
 }
 
-/// 保活检查：每天由后台循环调用一次，默认（keepalive_days <= 0）无条件刷新
-/// 全部带 refresh token 的账号；keepalive_days > 0 时仅刷新剩余不足该天数的账号。
+// ---------------------------------------------------------------------------
+// 保活策略：阈值（含比例兜底）/ 分片 / 抖动
+//
+// 改造前只有一条判据 `keepalive_days <= 0 || 剩余 < keepalive_days 天`，而出厂默认是 0，
+// 于是「每次启动 + 跨天第一轮」都会把**全部**明文账号轮换一遍（实测 12 个账号 9 秒轮完）。
+// 三个问题叠在一起：
+//
+// 1. **阈值语义**：0 表示「不筛选」= 每天全量，等于没有阈值；
+// 2. **集中到期**：所有账号同一天被刷 → 所有账号同一天到期 → 同一天再次全量；
+// 3. **零延迟**：一轮内所有请求背靠背发出，既是明显的机器特征，也容易撞上服务端限流。
+//
+// 现在的口径（全部是纯函数，便于用固定时钟断言）：
+//
+// - 阈值：`keepalive_days > 0` 才启用；**比例兜底** `effective = min(N 天, lifetime × 25%)`，
+//   其中 `lifetime = expiresAt - refreshedAt`。目的：若某个档位的服务端只发很短的
+//   `expiresIn`（例如 2 小时），固定 7 天阈值会让「剩余 < 7 天」永远成立 → 又退化成每轮全量。
+//   `refreshedAt` 缺失时不做比例兜底（只认 N 天），因为算不出寿命。
+// - 分片：`keepalive_shard(id, shards) == (now/86400000) % shards` 才处理，
+//   把「同一天到期」摊到 `keepalive_shard_days`（默认 7）天里 → 单个账号约每 21 天轮换一次。
+// - 硬兜底：`剩余 < min(effective, 3 天)` 一律处理，否则应用多日未启动会错过过期。
+// - 抖动：整轮开始随机 0–120 秒（**仅当真有候选账号**），账号之间随机 500–3000 毫秒。
+// ---------------------------------------------------------------------------
+
+const DAY_MS: i64 = 24 * 3600 * 1000;
+
+/// 硬兜底：无论阈值多小（含比例兜底缩到分钟级的情形），剩余不足 3 天一律处理。
+const KEEPALIVE_HARD_FLOOR_MS: i64 = 3 * DAY_MS;
+
+/// 比例兜底：有效阈值最多取凭据寿命的这个百分比。
+const KEEPALIVE_LIFETIME_RATIO_PERCENT: i64 = 25;
+
+/// 账号之间的抖动区间（毫秒）。
+const KEEPALIVE_ACCOUNT_JITTER_MIN_MS: u64 = 500;
+const KEEPALIVE_ACCOUNT_JITTER_MAX_MS: u64 = 3_000;
+
+/// 整轮开始时的抖动上限（毫秒）。
+const KEEPALIVE_ROUND_JITTER_MAX_MS: u64 = 120_000;
+
+/// 抖动等待总开关：生产恒开；单测默认关掉。
 ///
-/// 高频保活是为了避免官方服务端清理闲置的 refresh 会话——曾出现闲置数天后
-/// 刷新返回 12153 invalid_grant（Session doesn't have required client）导致
-/// 账号被迫重新登录。
+/// 为什么需要开关：`run_keepalive_cycle` 的用例如果真等 0–120 秒 + 每账号 0.5–3 秒，
+/// 单次 `cargo test` 会被拖到分钟级。因此「等多久」抽成纯函数（[`jitter_delay_ms`] /
+/// [`keepalive_round_delay_ms`] / [`keepalive_account_delay_ms`]，用固定 seed 断言边界），
+/// 生产路径只负责生成 seed 并真的 sleep。`cfg!(test)` 只是初始值，生产构建里恒为 `true`。
+static KEEPALIVE_JITTER_ENABLED: AtomicBool = AtomicBool::new(!cfg!(test));
+
+fn keepalive_jitter_enabled() -> bool {
+    KEEPALIVE_JITTER_ENABLED.load(Ordering::SeqCst)
+}
+
+/// FNV-1a 64 位哈希：分片与抖动种子共用同一份实现。
+///
+/// 必须是**稳定可复现**的：同一个账号 id 在任何版本、任何机器上都要落到同一个分片，
+/// 否则「今天轮到谁」每天都会重排，分摊就失效了。因此用固定常量的 FNV-1a 而不是
+/// `DefaultHasher`（标准库不保证跨版本一致）。
+fn fnv1a_64(id: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// 账号 → 分片号（`0..shards`）。`shards` 为 0 时按 1 处理（绝不除零）。
+pub(crate) fn keepalive_shard(id: &str, shards: u32) -> u32 {
+    let shards = u64::from(shards.max(1));
+    (fnv1a_64(id) % shards) as u32
+}
+
+/// 当天对应的分片号：`(now / 86400000) % shards`。
+///
+/// 用 UTC 日界而不是本地时区的「今天」：这个值的唯一作用是「今天轮到哪一批」，
+/// 时区偏移只会把换批时刻挪几个小时，但会引入一个夏令时相关的漂移源。
+pub(crate) fn keepalive_today_shard(now: i64, shards: u32) -> u32 {
+    let shards = i64::from(shards.max(1));
+    let day = now.div_euclid(DAY_MS).rem_euclid(shards);
+    day as u32
+}
+
+/// 分片数：来自配置 `keepalive_shard_days`，缺省 7，收敛到 1–30。
+///
+/// 范围收敛放在**使用处**而不是保存处：后端对配置数字不做范围校验是既有约定
+/// （设置页负责把输入收敛到 0–90），这里 clamp 保证任何越界值都不会让分片逻辑失效
+/// （0 会除零、负数会让取模结果为负）。
+pub(crate) fn keepalive_shard_count(cfg: &Value) -> u32 {
+    let days = cfg
+        .get("keepalive_shard_days")
+        .and_then(Value::as_i64)
+        .unwrap_or(crate::modules::config::KEEPALIVE_SHARD_DAYS_DEFAULT);
+    days.clamp(1, crate::modules::config::KEEPALIVE_SHARD_DAYS_MAX) as u32
+}
+
+/// 账号 id（分片键）：`id` 优先，退回 `uid`，再退回展示名。
+///
+/// 分片必须对「同一个人」稳定：`id` 是本工具生成的稳定 id，`uid` 是官方 uid，
+/// 两者都比可改的展示名可靠；三者都没有时用展示名兜底（宁可抖动，也不要跳过账号）。
+fn keepalive_shard_key(account: &Value) -> String {
+    account_identity(account)
+        .unwrap_or_else(|| crate::modules::account::account_display_name(account))
+}
+
+/// 凭据寿命（`expiresAt - refreshedAt`，毫秒）；`refreshedAt` 缺失或非正 → `None`。
+///
+/// `None` 的意思是「算不出寿命」，不是「寿命为 0」：前者禁用比例兜底，后者会把阈值压到 0。
+fn keepalive_lifetime_ms(account: &Value) -> Option<i64> {
+    let expires_at = account.get("expiresAt").and_then(Value::as_i64)?;
+    let refreshed_at = account.get("refreshedAt").and_then(Value::as_i64)?;
+    if refreshed_at <= 0 || expires_at <= refreshed_at {
+        return None;
+    }
+    Some(expires_at - refreshed_at)
+}
+
+/// 有效阈值（毫秒）：`min(N 天, lifetime × 25%)`；`keepalive_days <= 0` 返回 0（= 关闭）。
+///
+/// 比例兜底的意义只在「服务端发短令牌」时才显现：寿命 2 小时 → 阈值 30 分钟，
+/// 于是「剩余 90 分钟」不会被误判成到期，而「剩余 20 分钟」会。若没有这条，
+/// 短令牌档位下 `剩余 < 7 天` 恒成立，每轮都是全量刷新。
+pub(crate) fn keepalive_effective_threshold_ms(
+    keepalive_days: i64,
+    lifetime_ms: Option<i64>,
+) -> i64 {
+    if keepalive_days <= 0 {
+        return 0;
+    }
+    let by_days = keepalive_days.saturating_mul(DAY_MS);
+    match lifetime_ms.filter(|lifetime| *lifetime > 0) {
+        Some(lifetime) => {
+            // 先乘后除会溢出到 i64 之外的可能性极低，但仍用 saturating 保住「绝不 panic」。
+            let by_lifetime = lifetime.saturating_mul(KEEPALIVE_LIFETIME_RATIO_PERCENT) / 100;
+            by_days.min(by_lifetime)
+        }
+        None => by_days,
+    }
+}
+
+/// 某个账号的有效阈值（含比例兜底）。
+pub(crate) fn keepalive_account_threshold_ms(account: &Value, cfg: &Value) -> i64 {
+    let days = cfg
+        .get("keepalive_days")
+        .and_then(Value::as_i64)
+        .unwrap_or(crate::modules::config::KEEPALIVE_DEFAULT_DAYS);
+    keepalive_effective_threshold_ms(days, keepalive_lifetime_ms(account))
+}
+
+/// 只按阈值判断「该不该续期」（不含分片过滤）。
+///
+/// - `keepalive_days <= 0` → 关闭后台保活：一律 `false`（惰性续期与 401 重试不受影响）；
+/// - `expiresAt` 缺失 → `true`（算不出到期时间，只能当作该续期，与改造前一致）；
+/// - 其余：`expiresAt - now < effective`（已过期自然成立）。
+pub(crate) fn keepalive_is_due(account: &Value, cfg: &Value, now: i64) -> bool {
+    let threshold = keepalive_account_threshold_ms(account, cfg);
+    if threshold <= 0 {
+        return false;
+    }
+    match account.get("expiresAt").and_then(Value::as_i64) {
+        Some(expires_at) => expires_at - now < threshold,
+        None => true,
+    }
+}
+
+/// 本轮是否真的处理这个账号：阈值 + 分片 + 硬兜底。
+///
+/// `process = due && (shard_match || 剩余 < hard_floor)`，`hard_floor = min(effective, 3 天)`。
+/// 硬兜底是「应用多日未启动」的保险：若只在分片日处理，错过那天就要等下一轮分片周期，
+/// 短令牌档位会直接过期。
+pub(crate) fn keepalive_should_process(account: &Value, cfg: &Value, now: i64) -> bool {
+    if !keepalive_is_due(account, cfg, now) {
+        return false;
+    }
+    let shards = keepalive_shard_count(cfg);
+    let shard_match = keepalive_shard(&keepalive_shard_key(account), shards)
+        == keepalive_today_shard(now, shards);
+    // `expiresAt` 缺失（第三方号池导入的账号常见）：没有剩余时间可用，只按分片摊开。
+    // 直接 `true` 会让这批账号「永远 due」，每轮都被全量轮换——正是本轮要消掉的形态。
+    let Some(expires_at) = account.get("expiresAt").and_then(Value::as_i64) else {
+        return shard_match;
+    };
+    let hard_floor = keepalive_account_threshold_ms(account, cfg).min(KEEPALIVE_HARD_FLOOR_MS);
+    shard_match || expires_at - now < hard_floor
+}
+
+/// 最小抖动函数：xorshift64 取一次，映射到 `[min, max]`（含两端）。
+///
+/// 仓库没有 `rand` 依赖，也不为一次抖动引入一个（构建时间与供应链成本都不值得）。
+/// 同一 `seed` 必然得到同一结果——单测靠这一点断言边界，不需要真的 sleep。
+/// `min == max` 时直接返回该值（连哈希都不用，语义最清楚）。
+pub(crate) fn jitter_delay_ms(seed: u64, min: u64, max: u64) -> u64 {
+    let (low, high) = if min <= max { (min, max) } else { (max, min) };
+    if low == high {
+        return low;
+    }
+    // xorshift64 的状态不能为 0（会永远停在 0），用 `| 1` 保证非零。
+    let mut state = seed | 1;
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    let span = high - low + 1;
+    low + state % span
+}
+
+/// 整轮开始前的抖动：没有候选账号时**不等待**（0 毫秒）。
+///
+/// 这条「零候选 → 零等待」本身就是需求的一部分：每天的例行轮询里大多数时候没人要处理，
+/// 若先睡 0–120 秒再发现无事可做，用户关窗口、进程退出都会拖一段时间。
+pub(crate) fn keepalive_round_delay_ms(seed: u64, candidates: usize) -> u64 {
+    if candidates == 0 {
+        return 0;
+    }
+    jitter_delay_ms(seed, 0, KEEPALIVE_ROUND_JITTER_MAX_MS)
+}
+
+/// 账号之间的抖动（毫秒）。
+pub(crate) fn keepalive_account_delay_ms(seed: u64) -> u64 {
+    jitter_delay_ms(
+        seed,
+        KEEPALIVE_ACCOUNT_JITTER_MIN_MS,
+        KEEPALIVE_ACCOUNT_JITTER_MAX_MS,
+    )
+}
+
+/// 生产路径的 seed：当前时间纳秒再与一个盐异或（同一毫秒内不同账号也不会同值）。
+fn keepalive_seed(salt: u64) -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0);
+    nanos ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// 生产路径的等待：抖动关掉（单测）或时长为 0 时直接返回，不产生任何 await 点。
+async fn keepalive_wait(delay_ms: u64) {
+    if delay_ms == 0 || !keepalive_jitter_enabled() {
+        return;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+}
+
+/// 保活检查：每天由后台循环调用一次。
+///
+/// 谁进入候选由 [`keepalive_should_process`] 决定（阈值 + 分片 + 硬兜底）：
+/// `keepalive_days > 0`（出厂 7 天）才启用，`0` 表示**关闭后台主动保活**。
+/// 惰性续期（`ensure_fresh_token`）与 401 重试不经这条判据，关闭保活不影响它们。
+///
+/// 为什么要保活：服务端会清理长期闲置的 refresh 会话——闲置数天后刷新返回 12153
+/// invalid_grant（Session doesn't have required client），账号被迫重新登录。
+/// 分片把「同一天到期 → 同一天全量」的共振摊开，抖动再把请求本身摊开。
 ///
 /// 每个账号的结果分三档：`ok` / `failed`（吊销，需重新登录）/ `temporary_failed`
 /// （断网、5xx 等，稍后自动重试，**不算**账号失效）。T01 之后另加几档，形状不变：
@@ -1669,32 +2345,38 @@ fn should_spawn_verify(stale: bool, has_rt: bool, marked: bool) -> bool {
 /// - `kept_plaintext`：live 是加密信封、库内明文仍有效，保留明文（R6-01）；
 /// - `skipped`：本次没刷新（认证文件正在被写 / 抢不到 `credentials.lock` /
 ///   凭据是加密信封）。**不是失败**：信封账号计入这一档，不计 `failed`（R6-02）。
+///
+/// 返回值形状不变（`checked` 仍是账号总数，`refreshed` 只含真正进入候选的账号），
+/// 前端与诊断包按同一份形状读取。
 pub async fn run_keepalive_cycle() -> Value {
     let Some(_guard) = RunFlagGuard::try_acquire(&KEEPALIVE_RUNNING) else {
         return json!({"skipped": "already_running"});
     };
     let cfg = load_checkin_config();
-    let keep_days = cfg
-        .get("keepalive_days")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+    // 整轮用**同一个** `now`：否则跨过日界的那一瞬间，分片号会在同一轮里换掉。
+    let now = now_ms();
     let accounts = crate::modules::account::load_accounts();
     let total = accounts.len();
+    // 第一遍只做纯判定，把候选筛出来：
+    // - R6-06：临时副本不该出现在账号库里（正常账号库不会有），万一出现也绝不刷新；
+    // - 不过阈值/分片的账号连「信封清理」都不做（那不是保活的职责，惰性续期路径会处理）。
+    let candidates: Vec<Value> = accounts
+        .into_iter()
+        .filter(|acc| !is_at_rest_temp(acc))
+        .filter(|acc| keepalive_should_process(acc, &cfg, now))
+        .collect();
     let mut results: Vec<Value> = Vec::new();
-    for mut acc in accounts {
-        // R6-06 防御：临时副本不该出现在账号库里（正常账号库不会有），万一出现也绝不刷新。
-        if is_at_rest_temp(&acc) {
-            continue;
-        }
-        let exp = acc.get("expiresAt").and_then(|v| v.as_i64());
-        let stale = keep_days <= 0
-            || match exp {
-                Some(e) => now_ms() >= e || e - now_ms() < keep_days * 24 * 3600 * 1000,
-                None => true,
-            };
-        if !stale {
-            continue;
-        }
+    // 没有任何候选：整轮立即返回，连抖动的 sleep 都不建立（这是「关闭保活后退出更快」
+    // 的直接体现：后台不再每天无意义地空转一分钟）。
+    if candidates.is_empty() {
+        return json!({"checked": total, "refreshed": results});
+    }
+    keepalive_wait(keepalive_round_delay_ms(
+        keepalive_seed(0),
+        candidates.len(),
+    ))
+    .await;
+    for mut acc in candidates {
         // R6-02：信封凭据必须在「缺 refresh token」判空**之前**判掉，否则每次启动/保活
         // 都会给信封账号补一条「缺少 refresh token ⇒ 需重新登录」的误导性标记。
         // 这里计 `skipped`（不是 `failed`）：账号没失效，只是本工具读不出明文。
@@ -1735,6 +2417,12 @@ pub async fn run_keepalive_cycle() -> Value {
             }));
             continue;
         }
+        // 抖动只加在**真会打接口**的那一步之前：信封与缺 refresh token 两条分支不发请求，
+        // 给它们加延迟纯属拖慢这一轮。seed 带账号身份，故同一轮里两个账号的等待互相独立。
+        keepalive_wait(keepalive_account_delay_ms(keepalive_seed(fnv1a_64(
+            &keepalive_shard_key(&acc),
+        ))))
+        .await;
         let fresh = refresh_account_token(acc).await;
         let failed = has_relogin_marker(&fresh);
         let temporary = !failed
@@ -2211,6 +2899,7 @@ mod tests {
         let json_401 = crate::modules::config::sanitize_error_payload(
             401,
             json!({"code": 401, "message": "Unauthorized"}),
+            None,
         );
         assert_eq!(
             classify_refresh_failure(&json_401),
@@ -2230,6 +2919,7 @@ mod tests {
         let wrapped = crate::modules::config::sanitize_error_payload(
             401,
             json!({"code": 401, "message": "<html><body>扫码登录</body></html>"}),
+            None,
         );
         let failure = classify_refresh_failure(&wrapped);
         assert_eq!(
@@ -3351,7 +4041,8 @@ mod tests {
             "variant": "cn",
             "access_token": envelope(),
             "refresh_token": envelope(),
-            // 过期 → 保活一定想处理它（默认 keepalive_days=0 时本就无条件处理）。
+            // 已过期 → 无论分片轮到谁都会进入候选（`剩余 < hard_floor` 这条硬兜底恒成立），
+            // 因此这个用例不依赖「今天是哪一片」（0.7.5 起出厂阈值是 7 天，不再是 0=全量）。
             "expiresAt": 1_700_000_000_000i64,
         });
         seed_accounts(&account);
@@ -4115,5 +4806,963 @@ mod tests {
         let kept_25h = ensure_fresh_token(fresh_25h, &cfg).await;
         assert_eq!(REFRESH_HTTP_CALLS.load(Ordering::SeqCst), calls_before);
         assert_eq!(kept_25h["access_token"], "AT1");
+    }
+
+    // -----------------------------------------------------------------------
+    // 保活策略：阈值 / 比例兜底 / 分片 / 抖动（纯函数，不碰 IO）
+    // -----------------------------------------------------------------------
+
+    /// 构造只含保活两字段的配置（其余键与判定无关）。
+    fn keepalive_cfg(days: i64, shard_days: i64) -> Value {
+        json!({"keepalive_days": days, "keepalive_shard_days": shard_days})
+    }
+
+    /// 固定时钟：2023-11-14T22:13:20Z（`/86400000 % 7 == 5`，分片用例靠它固定「今天」）。
+    const KEEPALIVE_NOW: i64 = 1_700_000_000_000;
+
+    /// 28 天寿命 + 指定剩余时间的账号（`refreshedAt` 由寿命反推）。
+    fn account_with_remaining(remaining_ms: i64, lifetime_ms: i64) -> Value {
+        let expires_at = KEEPALIVE_NOW + remaining_ms;
+        json!({
+            "expiresAt": expires_at,
+            "refreshedAt": expires_at - lifetime_ms,
+        })
+    }
+
+    /// 阈值矩阵：N 天内才轮换；N=0 是「关闭」，不再全量。
+    #[test]
+    fn keepalive_threshold_matrix() {
+        const DAYS_28: i64 = 28 * DAY_MS;
+        let cfg = keepalive_cfg(7, 7);
+
+        // 剩余 20 天（寿命 28 天 → 比例兜底 7 天，min 仍是 7 天）→ 不动。
+        assert!(
+            !keepalive_is_due(
+                &account_with_remaining(20 * DAY_MS, DAYS_28),
+                &cfg,
+                KEEPALIVE_NOW
+            ),
+            "剩余 20 天远大于 7 天阈值，不得进入候选"
+        );
+        // 剩余 6 天 → 进入候选。
+        assert!(keepalive_is_due(
+            &account_with_remaining(6 * DAY_MS, DAYS_28),
+            &cfg,
+            KEEPALIVE_NOW
+        ));
+        // 已过期 → 必然进入候选。
+        assert!(keepalive_is_due(
+            &account_with_remaining(-DAY_MS, DAYS_28),
+            &cfg,
+            KEEPALIVE_NOW
+        ));
+        // `expiresAt` 缺失 → 算不出到期时间，按「该续期」处理（与改造前一致）。
+        assert!(keepalive_is_due(
+            &json!({"refreshedAt": KEEPALIVE_NOW}),
+            &cfg,
+            KEEPALIVE_NOW
+        ));
+
+        // N=0 = 关闭后台保活：连「已过期」都不进候选（惰性续期与 401 重试另有入口）。
+        let disabled = keepalive_cfg(0, 7);
+        for remaining in [20 * DAY_MS, 6 * DAY_MS, -DAY_MS] {
+            assert!(
+                !keepalive_is_due(
+                    &account_with_remaining(remaining, DAYS_28),
+                    &disabled,
+                    KEEPALIVE_NOW
+                ),
+                "keepalive_days=0 必须关闭主动保活（remaining={remaining}）"
+            );
+        }
+        assert!(!keepalive_is_due(&json!({}), &disabled, KEEPALIVE_NOW));
+
+        // 缺字段的配置按出厂默认 7 天（生产路径上 `load_checkin_config` 总会补齐）。
+        assert!(keepalive_is_due(
+            &account_with_remaining(6 * DAY_MS, DAYS_28),
+            &json!({}),
+            KEEPALIVE_NOW
+        ));
+    }
+
+    /// 比例兜底：短寿命档位的阈值自动缩到寿命的 25%，既不「永远 due」也不「永远不 due」。
+    #[test]
+    fn keepalive_lifetime_ratio_backstop() {
+        // 寿命 2 小时 → 阈值 30 分钟。
+        assert_eq!(
+            keepalive_effective_threshold_ms(7, Some(2 * 3600 * 1000)),
+            30 * 60 * 1000
+        );
+        // 剩余 90 分钟 > 30 分钟 → 不轮换（若没有比例兜底，7 天阈值会让它恒为 due）。
+        let cfg = keepalive_cfg(7, 7);
+        let lifetime = 2 * 3600 * 1000;
+        assert!(!keepalive_is_due(
+            &account_with_remaining(90 * 60 * 1000, lifetime),
+            &cfg,
+            KEEPALIVE_NOW
+        ));
+        // 剩余 20 分钟 < 30 分钟 → 轮换。
+        assert!(keepalive_is_due(
+            &account_with_remaining(20 * 60 * 1000, lifetime),
+            &cfg,
+            KEEPALIVE_NOW
+        ));
+
+        // 寿命 28 天时退化成 N 天阈值本身（比例兜底不放大阈值）。
+        assert_eq!(
+            keepalive_effective_threshold_ms(7, Some(28 * DAY_MS)),
+            7 * DAY_MS
+        );
+        // `refreshedAt` 缺失：只认 N 天，不做比例兜底。
+        assert_eq!(keepalive_effective_threshold_ms(7, None), 7 * DAY_MS);
+        // 寿命 0 / 负值同样视为算不出寿命。
+        assert_eq!(keepalive_effective_threshold_ms(7, Some(0)), 7 * DAY_MS);
+        // N=0 恒为关闭，比例兜底不得把它变成正数。
+        assert_eq!(
+            keepalive_effective_threshold_ms(0, Some(2 * 3600 * 1000)),
+            0
+        );
+        assert_eq!(keepalive_effective_threshold_ms(-3, None), 0);
+    }
+
+    /// 分片：同一 id 稳定、7 个分片铺满、`shard_match` 与 `hard_floor` 两条分支各覆盖一次。
+    #[test]
+    fn keepalive_sharding_spreads_and_has_hard_floor() {
+        // 稳定可复现：换版本、换机器都必须是同一个分片（FNV-1a 固定常量）。
+        assert_eq!(keepalive_shard("acc-0", 7), 5);
+        assert_eq!(keepalive_shard("acc-0", 7), 5);
+        assert_eq!(keepalive_shard("acc-1", 7), 2);
+
+        // 7 个 id 在 7 个分片上正好各占一个（构造的分布，锁住哈希实现）。
+        let shards: Vec<u32> = [
+            "acc-0", "acc-1", "acc-2", "acc-3", "acc-4", "acc-6", "acc-7",
+        ]
+        .iter()
+        .map(|id| keepalive_shard(id, 7))
+        .collect();
+        assert_eq!(shards, vec![5, 2, 4, 1, 0, 6, 3]);
+
+        // 分片数退化情形绝不除零。
+        assert_eq!(keepalive_shard("acc-0", 0), 0);
+        assert_eq!(keepalive_shard("acc-0", 1), 0);
+
+        // 当天分片：`now / 86400000 % shards`。
+        assert_eq!(keepalive_today_shard(KEEPALIVE_NOW, 7), 5);
+        assert_eq!(keepalive_today_shard(KEEPALIVE_NOW + DAY_MS, 7), 6);
+        assert_eq!(keepalive_today_shard(KEEPALIVE_NOW, 0), 0);
+
+        // 配置里的分片数收敛到 1–30。
+        assert_eq!(keepalive_shard_count(&keepalive_cfg(7, 7)), 7);
+        assert_eq!(keepalive_shard_count(&json!({})), 7);
+        assert_eq!(keepalive_shard_count(&keepalive_cfg(7, 0)), 1);
+        assert_eq!(keepalive_shard_count(&keepalive_cfg(7, -5)), 1);
+        assert_eq!(keepalive_shard_count(&keepalive_cfg(7, 999)), 30);
+
+        // 分支一：due + 分片正好命中「今天」→ 处理（acc-0 的分片 == 今天的分片 5）。
+        let cfg = keepalive_cfg(7, 7);
+        let on_shard = json!({
+            "id": "acc-0",
+            "expiresAt": KEEPALIVE_NOW + 6 * DAY_MS,
+            "refreshedAt": KEEPALIVE_NOW + 6 * DAY_MS - 28 * DAY_MS,
+        });
+        assert!(keepalive_should_process(&on_shard, &cfg, KEEPALIVE_NOW));
+
+        // 分支二：due 但分片不是今天 → 本轮不动（剩余 6 天，硬兜底 3 天没触发）。
+        let off_shard = json!({
+            "id": "acc-1",
+            "expiresAt": KEEPALIVE_NOW + 6 * DAY_MS,
+            "refreshedAt": KEEPALIVE_NOW + 6 * DAY_MS - 28 * DAY_MS,
+        });
+        assert!(!keepalive_should_process(&off_shard, &cfg, KEEPALIVE_NOW));
+
+        // 分支三：分片不匹配但剩余不足硬兜底 3 天 → 仍然处理（应用多日未启动的保险）。
+        let urgent = json!({
+            "id": "acc-1",
+            "expiresAt": KEEPALIVE_NOW + DAY_MS,
+            "refreshedAt": KEEPALIVE_NOW + DAY_MS - 28 * DAY_MS,
+        });
+        assert!(keepalive_should_process(&urgent, &cfg, KEEPALIVE_NOW));
+
+        // 阈值没到 → 连分片都不看（剩余 20 天且分片命中今天也不处理）。
+        let not_due = json!({
+            "id": "acc-0",
+            "expiresAt": KEEPALIVE_NOW + 20 * DAY_MS,
+            "refreshedAt": KEEPALIVE_NOW + 20 * DAY_MS - 28 * DAY_MS,
+        });
+        assert!(!keepalive_should_process(&not_due, &cfg, KEEPALIVE_NOW));
+
+        // 分片数 = 1：每天都是同一个分片，等价于关闭分片（阈值仍然生效）。
+        let single = keepalive_cfg(7, 1);
+        assert!(keepalive_should_process(&off_shard, &single, KEEPALIVE_NOW));
+
+        // `expiresAt` 缺失：永远 due，但**只按分片**摊开。7 个 id 铺满 7 个分片，
+        // 所以「今天」只有分片 5 的那个账号被处理（否则这批账号每轮都被全量轮换）。
+        let no_expiry: Vec<Value> = [
+            "acc-0", "acc-1", "acc-2", "acc-3", "acc-4", "acc-6", "acc-7",
+        ]
+        .iter()
+        .map(|id| json!({"id": id}))
+        .collect();
+        let processed: Vec<&Value> = no_expiry
+            .iter()
+            .filter(|acc| keepalive_should_process(acc, &cfg, KEEPALIVE_NOW))
+            .collect();
+        assert_eq!(processed.len(), 1, "无 expiresAt 的账号也必须摊到某一天");
+        assert_eq!(processed[0]["id"], "acc-0");
+    }
+
+    /// 抖动：同 seed 确定、落在 `[min, max]`、`min == max` 退化，以及「无候选不等待」。
+    #[test]
+    fn keepalive_jitter_is_deterministic_and_bounded() {
+        // 同 seed 同结果（生产路径只 sleep 一次，纯函数必须可断言）。
+        assert_eq!(
+            jitter_delay_ms(42, 500, 3_000),
+            jitter_delay_ms(42, 500, 3_000)
+        );
+        // 大量 seed 都落在区间内（含两端）。
+        for seed in 0..2_000u64 {
+            for (min, max) in [(500u64, 3_000u64), (0, 120_000), (0, 0), (7, 7)] {
+                let value = jitter_delay_ms(seed, min, max);
+                assert!(
+                    value >= min && value <= max,
+                    "seed={seed} min={min} max={max} value={value}"
+                );
+            }
+        }
+        // 退化：min == max 直接返回该值（不消耗哈希）。
+        assert_eq!(jitter_delay_ms(0, 1_500, 1_500), 1_500);
+        assert_eq!(jitter_delay_ms(u64::MAX, 0, 0), 0);
+        // 参数写反也按区间处理，不 panic、不越界。
+        assert_eq!(jitter_delay_ms(9, 100, 100), 100);
+        assert!((5..=10).contains(&jitter_delay_ms(9, 10, 5)));
+
+        // 两个生产路径的包装函数：账号抖动落在 500–3000ms，整轮抖动在无候选时为 0。
+        for seed in [0u64, 1, 2, 99, u64::MAX] {
+            let account = keepalive_account_delay_ms(seed);
+            assert!((500..=3_000).contains(&account), "seed={seed} {account}");
+            assert_eq!(keepalive_round_delay_ms(seed, 0), 0, "无候选不得等待");
+            assert!(keepalive_round_delay_ms(seed, 3) <= 120_000);
+        }
+        // 有候选时整轮抖动才可能为正（seed 里必然混入当前时间，这里只断言上界与确定性）。
+        assert_eq!(
+            keepalive_round_delay_ms(7, 1),
+            keepalive_round_delay_ms(7, 1)
+        );
+    }
+
+    /// 保活整体：**未到期的账号零请求，到期的账号照常发一次**。
+    ///
+    /// 走真实的 `run_keepalive_cycle`（沙箱账号库 + 沙箱家目录）。两个账号构成对照：
+    /// - 未到期（剩余 20 天 / 阈值 7 天）→ 必须**既不进候选、也不打接口**；
+    /// - 阳性对照（剩余 2 天 < 硬兜底 3 天）→ 必须处理，**且与「今天轮到哪一片」无关**。
+    ///
+    /// 为什么必须有阳性对照：只断言「零请求」会在判据被改成恒 `false` 时依然绿（QA 抓到的
+    /// 假绿）。这里先直接断言 `keepalive_is_due` 为假（证明用例不是靠分片没命中才过），
+    /// 再断言阳性对照真的产生了一次请求，两者共同锁住「筛的是到期，不是分片」。
+    #[tokio::test]
+    async fn keepalive_cycle_only_touches_due_accounts() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let now = now_ms();
+        // 与 `run_keepalive_cycle` 内部读到的是同一份配置（出厂 7 天阈值 / 7 个分片）。
+        let cfg = load_checkin_config();
+
+        // 剩余 20 天、寿命 28 天 → 阈值 7 天，远未到期。
+        let not_due = json!({
+            "id": "acc-keepalive-not-due",
+            "uid": "uid-keepalive-not-due",
+            "variant": "cn",
+            "access_token": "at-not-due",
+            "refresh_token": "rt-not-due",
+            "expiresAt": now + 20 * DAY_MS,
+            "refreshedAt": now + 20 * DAY_MS - 28 * DAY_MS,
+        });
+        // 阳性对照：剩余 2 天 → 命中「剩余 < min(effective, 3 天)」硬兜底，不受分片影响。
+        let urgent = json!({
+            "id": "acc-keepalive-urgent",
+            "uid": "uid-keepalive-urgent",
+            "variant": "cn",
+            "access_token": "at-urgent",
+            "refresh_token": "rt-urgent",
+            "expiresAt": now + 2 * DAY_MS,
+            "refreshedAt": now + 2 * DAY_MS - 28 * DAY_MS,
+        });
+        crate::modules::account::save_accounts(&[not_due.clone(), urgent.clone()])
+            .expect("写入沙箱账号库");
+
+        // 判据自证：未到期的那个是「阈值没过」，不是「分片没命中」。
+        assert!(
+            !keepalive_is_due(&not_due, &cfg, now),
+            "夹具必须落在阈值之外（出厂 7 天）"
+        );
+        assert!(!keepalive_should_process(&not_due, &cfg, now));
+        assert!(
+            keepalive_should_process(&urgent, &cfg, now),
+            "剩余不足硬兜底 3 天必须处理，与今天是哪一片无关"
+        );
+
+        override_refresh_url("acc-keepalive-urgent");
+        let calls_before = REFRESH_HTTP_CALLS.load(Ordering::SeqCst);
+        let summary = run_keepalive_cycle().await;
+        clear_refresh_url_override();
+
+        assert_eq!(
+            REFRESH_HTTP_CALLS.load(Ordering::SeqCst),
+            calls_before + 1,
+            "只有硬兜底那个账号该打接口（未到期的零请求）：{summary}"
+        );
+        assert_eq!(summary["checked"], 2, "{summary}");
+        assert_eq!(
+            summary["refreshed"].as_array().map(Vec::len),
+            Some(1),
+            "候选只能是到期的那个账号：{summary}"
+        );
+
+        // 未到期的账号一个字段都不许被动过（也没有任何失败诊断）。
+        let stored = crate::modules::account::find_account("acc-keepalive-not-due")
+            .expect("未到期账号必须还在库里");
+        assert_eq!(stored["access_token"], "at-not-due");
+        assert!(
+            stored.get("refresh_failed_at").is_none(),
+            "未到期账号不该被碰到：{stored}"
+        );
+        // 阳性对照确实尝试过刷新（本机不可达端口 → 暂时失败，不是「没发」）。
+        let urgent_stored = crate::modules::account::find_account("acc-keepalive-urgent")
+            .expect("阳性对照必须还在库里");
+        assert!(
+            urgent_stored
+                .get("refresh_failed_at")
+                .is_some_and(|value| value.is_i64()),
+            "到期的账号必须真的尝试过刷新：{urgent_stored}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // T1（issue #202 家族）：续期成功门槛、写回新鲜度、期限优先级、传输未知对账
+    // -----------------------------------------------------------------------
+
+    /// mock 刷新服务的回复方式。
+    enum MockReply {
+        /// 正常回一份 JSON。
+        Json(u16, Value),
+        /// **一个字节都不回直接断开**：`reqwest` 得到传输错误 → `http_request` 返回 `code == -1`。
+        Hangup,
+    }
+
+    /// 起一个只服务 1 个请求的 mock 刷新服务，并在「请求已到达、响应还没回」的窗口里执行
+    /// `hook`。
+    ///
+    /// `hook` 是这个用例组的关键：它精确复现「刷新请求在飞行中，用户用官方 OAuth 重登了
+    /// 同一 UID」——重登走 `save_collected_account`，**不经过** `credentials.lock`，
+    /// 因此只有把账号库改动夹在请求窗口里，才能证明写回前的代次核对真的生效。
+    async fn spawn_refresh_server_with_hook<F>(
+        reply: MockReply,
+        hook: F,
+    ) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn() + Send + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定本地测试端口");
+        let addr = listener.local_addr().expect("读取本地测试端口");
+        let url = format!("http://{addr}/v2/plugin/auth/token/refresh");
+        let handle = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            read_http_request(&mut socket).await;
+            hook();
+            match reply {
+                MockReply::Hangup => {
+                    let _ = socket.shutdown().await;
+                }
+                MockReply::Json(status, body) => {
+                    let payload = serde_json::to_string(&body).expect("序列化 mock 响应");
+                    let reason = if status == 200 { "OK" } else { "Error" };
+                    let reply = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            }
+        });
+        (url, handle)
+    }
+
+    /// 刷新成功的 mock 响应（服务端轮换 RT）。
+    fn success_response(access_token: &str, refresh_token: &str) -> MockReply {
+        MockReply::Json(
+            200,
+            json!({
+                "code": 0,
+                "data": {
+                    "accessToken": access_token,
+                    "refreshToken": refresh_token,
+                    "expiresIn": 7200,
+                }
+            }),
+        )
+    }
+
+    /// 一个带完整凭据的账号（用于刷新链路用例）。
+    fn refresh_fixture(id: &str, access_token: &str, refresh_token: &str) -> Value {
+        let now = now_ms();
+        json!({
+            "id": id,
+            "uid": format!("uid-{id}"),
+            "variant": "cn",
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "expiresAt": now + 60_000,
+            "refreshedAt": now - 100_000,
+        })
+    }
+
+    /// 用例 B-1：落盘第一次失败 → 有界重试后成功，凭据落盘且计为成功。
+    ///
+    /// 旧实现是 `let _ = upsert_account(&account);`：保存错误被吞掉，界面/计数仍报成功，
+    /// 而服务端已经把旧 RT 作废 —— 下次直接用旧 RT 刷成 `needs_relogin`。
+    #[tokio::test]
+    async fn refresh_retries_bounded_persist_and_succeeds() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let account = refresh_fixture("acc-persist-retry", "AT1", "RT1");
+        seed_accounts(&account);
+
+        let (url, server) =
+            spawn_refresh_server_with_hook(success_response("AT2", "RT2"), || {}).await;
+        let _override_guard = RefreshUrlOverrideGuard::set("acc-persist-retry", url);
+        crate::modules::account::fail_injection::fail_next_saves(1);
+        let result = refresh_account_token(account).await;
+        crate::modules::account::fail_injection::clear();
+        server.abort();
+
+        assert_eq!(result["access_token"], "AT2", "{result}");
+        assert_eq!(result["refresh_token"], "RT2", "{result}");
+        assert_eq!(
+            refresh_outcome(&result),
+            Some(REFRESH_OUTCOME_REFRESHED),
+            "落盘最终成功 → 正常成功路径：{result}"
+        );
+        assert!(
+            result.get("refresh_failed_at").is_none(),
+            "首次失败被重试救回：不该留失败诊断：{result}"
+        );
+        assert!(!has_relogin_marker(&result));
+
+        let stored =
+            crate::modules::account::find_account("acc-persist-retry").expect("账号必须还在库里");
+        assert_eq!(stored["access_token"], "AT2", "新凭据必须落盘：{stored}");
+        assert_eq!(stored["refresh_token"], "RT2", "{stored}");
+        assert!(!has_relogin_marker(&stored));
+    }
+
+    /// 用例 B-2：落盘**持续**失败 → 有界重试后停在可诊断状态，不写 `needs_relogin`，
+    /// 且成功计数不加一（outcome 是 `refreshed_persist_failed` + `refresh_failed_at`）。
+    #[tokio::test]
+    async fn refresh_persist_failure_is_bounded_and_not_counted_as_success() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let account = refresh_fixture("acc-persist-fail", "AT1", "RT1");
+        seed_accounts(&account);
+
+        let (url, server) =
+            spawn_refresh_server_with_hook(success_response("AT2", "RT2"), || {}).await;
+        let _override_guard = RefreshUrlOverrideGuard::set("acc-persist-fail", url);
+        crate::modules::account::fail_injection::fail_next_saves(10);
+        let result = refresh_account_token(account).await;
+        let remaining = crate::modules::account::fail_injection::remaining();
+        crate::modules::account::fail_injection::clear();
+        server.abort();
+
+        assert_eq!(
+            remaining,
+            10 - PERSIST_ATTEMPTS,
+            "重试必须**有界**：注入 10 次只允许消费 {PERSIST_ATTEMPTS} 次"
+        );
+        assert_eq!(
+            refresh_outcome(&result),
+            Some(REFRESH_OUTCOME_PERSIST_FAILED),
+            "没落盘就不算成功：{result}"
+        );
+        assert!(
+            !has_relogin_marker(&result),
+            "本地写不进去不是「账号失效」：不得写 needs_relogin：{result}"
+        );
+        assert!(
+            result
+                .get("refresh_failed_at")
+                .is_some_and(|value| value.is_i64()),
+            "必须留下失败诊断（保活/积分页据此显示「稍后重试」）：{result}"
+        );
+        let reason = result["refresh_failed_reason"].as_str().unwrap_or_default();
+        assert!(reason.contains("账号库写入失败"), "{reason}");
+        assert!(reason.contains("稍后自动重试"), "{reason}");
+
+        // 盘上仍是旧一代（一次都没写进去），且没有被标记成需重登。
+        let stored =
+            crate::modules::account::find_account("acc-persist-fail").expect("账号必须还在库里");
+        assert_eq!(stored["access_token"], "AT1", "{stored}");
+        assert!(!has_relogin_marker(&stored), "{stored}");
+
+        // 诊断通道必须看得见：事件日志记 `persist_failed/account_write_failed`，
+        // 且**没有**记成 `refreshed`（否则诊断会把「没落盘」显示成一切正常）。
+        let events = credential_events::recent(credential_events::MAX_EVENTS);
+        let actions: Vec<(&str, &str)> = events
+            .iter()
+            .filter_map(|event| {
+                Some((
+                    event.get("action")?.as_str()?,
+                    event.get("reason")?.as_str()?,
+                ))
+            })
+            .collect();
+        assert!(
+            actions.contains(&(
+                credential_events::ACTION_PERSIST_FAILED,
+                credential_events::REASON_ACCOUNT_WRITE_FAILED
+            )),
+            "落盘失败必须留下 persist_failed 事件：{actions:?}"
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|(action, _)| *action == credential_events::ACTION_REFRESHED),
+            "没落盘就不许记 refreshed：{actions:?}"
+        );
+    }
+
+    /// 用例 B-3：落盘失败后，**同一账号的后续调用**必须拿到新凭据，而不是被消耗的旧 RT。
+    #[tokio::test]
+    async fn pending_credentials_are_reused_after_persist_failure() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let stale = refresh_fixture("acc-pending", "AT1", "RT1");
+        seed_accounts(&stale);
+
+        let (url, server) =
+            spawn_refresh_server_with_hook(success_response("AT2", "RT2"), || {}).await;
+        let _override_guard = RefreshUrlOverrideGuard::set("acc-pending", url);
+        crate::modules::account::fail_injection::fail_next_saves(10);
+        let first = refresh_account_token(stale.clone()).await;
+        server.abort();
+
+        assert_eq!(
+            refresh_outcome(&first),
+            Some(REFRESH_OUTCOME_PERSIST_FAILED)
+        );
+        assert_eq!(first["refresh_token"], "RT2", "{first}");
+
+        // 第二次调用：调用方手里还是**旧**快照（RT1 = 已被服务端消耗的那一个）。
+        // 刷新请求本身打不通（本机不可达端口），但只要缓存生效，返回的必须已是 RT2。
+        override_refresh_url("acc-pending");
+        let second = refresh_account_token(stale).await;
+        clear_refresh_url_override();
+        crate::modules::account::fail_injection::clear();
+
+        assert_eq!(
+            second["access_token"], "AT2",
+            "后续调用必须拿到新一代 access token：{second}"
+        );
+        assert_eq!(
+            second["refresh_token"], "RT2",
+            "绝不能把已被消耗的旧 RT 再交出去：{second}"
+        );
+        assert!(!has_relogin_marker(&second), "{second}");
+    }
+
+    /// 用例 B-3b：删除账号必须顺手清掉它的进程内待落盘凭据。
+    ///
+    /// 造数走真实链路（与 B-3 同一套）：落盘失败 → `remember_pending_credentials` 留下一条 →
+    /// 从生产入口 `account::delete_account` 删号。缓存键是 `account_identity`（`id` 优先、
+    /// 回退 `uid`），所以删号时必须拿整条记录、而不是 `account_id` 字符串去算键。
+    ///
+    /// 不清的后果不是泄漏（上界「每账号 1 条」，`HashMap` insert 覆盖），而是脏状态留到进程
+    /// 退出：下次排查「这个账号到底用哪一代令牌」会多出一条无法解释的记录。
+    #[tokio::test]
+    async fn deleting_account_clears_pending_credentials() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        const DELETED_ID: &str = "acc-pending-deleted";
+        let stale = refresh_fixture(DELETED_ID, "AT1", "RT1");
+        seed_accounts(&stale);
+
+        let (url, server) =
+            spawn_refresh_server_with_hook(success_response("AT2", "RT2"), || {}).await;
+        let _override_guard = RefreshUrlOverrideGuard::set(DELETED_ID, url);
+        crate::modules::account::fail_injection::fail_next_saves(10);
+        let first = refresh_account_token(stale).await;
+        server.abort();
+        crate::modules::account::fail_injection::clear();
+
+        assert_eq!(
+            refresh_outcome(&first),
+            Some(REFRESH_OUTCOME_PERSIST_FAILED),
+            "{first}"
+        );
+        assert!(
+            pending_credentials_store().contains_key(DELETED_ID),
+            "造数：落盘失败后进程内必须留着一条待落盘凭据"
+        );
+
+        crate::modules::account::delete_account(DELETED_ID).expect("删除沙箱里的账号");
+
+        assert!(
+            crate::modules::account::find_account(DELETED_ID).is_none(),
+            "账号本身必须已从账号库删除"
+        );
+        assert!(
+            !pending_credentials_store().contains_key(DELETED_ID),
+            "删除账号后不得再留着它的待落盘凭据"
+        );
+    }
+
+    /// 用例 B-4：旧快照 + 期间同 UID 新登录 → 写回被拒，盘上代次不倒退。
+    #[tokio::test]
+    async fn stale_snapshot_write_back_is_rejected_after_relogin() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let stale = refresh_fixture("acc-stale-writeback", "AT1", "RT1");
+        seed_accounts(&stale);
+
+        // 请求在飞行中时，用户用官方 OAuth 重登了同一 UID（新的 id 复用、新的令牌）。
+        let relogin = json!({
+            "id": "acc-stale-writeback",
+            "uid": "uid-acc-stale-writeback",
+            "variant": "cn",
+            "access_token": "AT-oauth",
+            "refresh_token": "RT-oauth",
+            "expiresAt": now_ms() + 3_600_000,
+            "refreshedAt": now_ms() + 1_000,
+        });
+        let relogin_for_hook = relogin.clone();
+        let (url, server) = spawn_refresh_server_with_hook(
+            // 旧一代的 RT 已被轮换/顶掉 → 服务端回吊销。
+            MockReply::Json(
+                401,
+                json!({"code": 12153, "message": "invalid_grant: Invalid refresh token"}),
+            ),
+            move || {
+                crate::modules::account::save_accounts(std::slice::from_ref(&relogin_for_hook))
+                    .expect("模拟重登写入账号库");
+            },
+        )
+        .await;
+        let _override_guard = RefreshUrlOverrideGuard::set("acc-stale-writeback", url);
+
+        let result = refresh_account_token(stale).await;
+        server.abort();
+
+        let stored =
+            crate::modules::account::find_account("acc-stale-writeback").expect("账号必须还在库里");
+        assert_eq!(
+            stored["access_token"], "AT-oauth",
+            "旧任务不得把旧快照写回、盖掉刚重登的凭据：{stored}"
+        );
+        assert_eq!(stored["refresh_token"], "RT-oauth", "{stored}");
+        assert!(
+            !has_relogin_marker(&stored),
+            "对已被顶掉的那一代做的结论不许扣到新登录态上：{stored}"
+        );
+        // 返回值是盘上的新登录态（adopt），不是旧一代的失败结论。
+        assert_eq!(result["access_token"], "AT-oauth", "{result}");
+        assert!(!has_relogin_marker(&result), "{result}");
+        assert_eq!(refresh_outcome(&result), Some(REFRESH_OUTCOME_ADOPTED));
+    }
+
+    /// 用例 B-5：`code == -1` 且本地已出现新代次 → 判为已成功对账，不标失败。
+    #[tokio::test]
+    async fn transport_unknown_with_new_generation_is_reconciled_as_success() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let stale = refresh_fixture("acc-unknown-newer", "AT1", "RT1");
+        seed_accounts(&stale);
+
+        let relogin = json!({
+            "id": "acc-unknown-newer",
+            "uid": "uid-acc-unknown-newer",
+            "variant": "cn",
+            "access_token": "AT-oauth",
+            "refresh_token": "RT-oauth",
+            "expiresAt": now_ms() + 3_600_000,
+            "refreshedAt": now_ms() + 1_000,
+        });
+        let relogin_for_hook = relogin.clone();
+        let (url, server) = spawn_refresh_server_with_hook(MockReply::Hangup, move || {
+            crate::modules::account::save_accounts(std::slice::from_ref(&relogin_for_hook))
+                .expect("模拟重登写入账号库");
+        })
+        .await;
+        let _override_guard = RefreshUrlOverrideGuard::set("acc-unknown-newer", url);
+
+        let result = refresh_account_token(stale).await;
+        server.abort();
+
+        assert_eq!(
+            result["access_token"], "AT-oauth",
+            "对账到新一代凭据就该采信它：{result}"
+        );
+        assert_eq!(refresh_outcome(&result), Some(REFRESH_OUTCOME_ADOPTED));
+        assert!(
+            result.get("refresh_failed_at").is_none(),
+            "传输未知 + 已出现新代次不是失败：{result}"
+        );
+        assert!(!has_relogin_marker(&result), "{result}");
+        let stored =
+            crate::modules::account::find_account("acc-unknown-newer").expect("账号必须还在库里");
+        assert_eq!(stored["access_token"], "AT-oauth", "{stored}");
+    }
+
+    /// 用例 B-6：`code == -1` 且**没有**新代次 → 暂时失败（不写 `needs_relogin`）。
+    #[tokio::test]
+    async fn transport_unknown_without_new_generation_is_temporary() {
+        let _env = lock_env().await;
+        let _sandbox = SandboxHome::new();
+        let account = refresh_fixture("acc-unknown-plain", "AT1", "RT1");
+        seed_accounts(&account);
+
+        // 本机不可达端口：连接直接失败，`http_request` 返回 `code == -1`。
+        override_refresh_url("acc-unknown-plain");
+        let result = refresh_account_token(account).await;
+        clear_refresh_url_override();
+
+        assert!(
+            result
+                .get("refresh_failed_at")
+                .is_some_and(|value| value.is_i64()),
+            "没有新代次就是暂时失败，要留诊断：{result}"
+        );
+        assert!(
+            !has_relogin_marker(&result),
+            "传输错误不是吊销：不得写 needs_relogin：{result}"
+        );
+        assert_eq!(
+            result["access_token"], "AT1",
+            "暂时失败必须保留原凭据：{result}"
+        );
+        assert_eq!(result["refresh_token"], "RT1", "{result}");
+        assert_eq!(refresh_outcome(&result), Some(REFRESH_OUTCOME_REFRESHED));
+    }
+
+    /// 用例 B-7：刷新期限的优先级与 `0` 占位值。
+    ///
+    /// 旧实现有两处错：① `norm_ts(0)` 返回 `Some(0)`，把「未设置」当成有效时刻；
+    /// ② 先取绝对字段、取不到就退到 `auth_raw` 的**旧值**，最后才看本次的
+    /// `refreshExpiresIn` —— 于是「响应只给相对有效期」时会被过时旧值顶掉。
+    #[test]
+    fn refresh_response_expiry_priority_and_zero_placeholder() {
+        let now = now_ms();
+        let base = json!({
+            "id": "acc-exp",
+            "refresh_token": "RT1",
+            "refreshExpiresAt": 1_600_000_000_000i64,
+            "auth_raw": {"refreshExpiresAt": 1_600_000_000_000i64},
+        });
+
+        // 1. `refreshExpiresAt: 0`（占位值）+ `refreshExpiresIn` → 用相对值，不用 0、不用旧值。
+        let mut account = base.clone();
+        let ok = apply_refresh_response(
+            &mut account,
+            &json!({
+                "code": 0,
+                "data": {
+                    "accessToken": "AT2",
+                    "refreshToken": "RT2",
+                    "refreshExpiresAt": 0,
+                    "refreshExpiresIn": 3600,
+                }
+            }),
+        );
+        assert!(ok, "成功响应必须返回 true");
+        let exp = account["refreshExpiresAt"]
+            .as_i64()
+            .expect("必须写明到期时刻");
+        assert!(
+            (exp - (now + 3_600_000)).abs() < 60_000,
+            "应当是「现在 + 3600s」，实际 {exp}"
+        );
+
+        // 2. 只给相对值、且账上带着**过时**的旧绝对时间 → 本次相对值优先。
+        let mut account = base.clone();
+        assert!(apply_refresh_response(
+            &mut account,
+            &json!({
+                "code": 0,
+                "data": {"accessToken": "AT2", "refreshToken": "RT2", "refreshExpiresIn": 60}
+            })
+        ));
+        let exp = account["refreshExpiresAt"]
+            .as_i64()
+            .expect("必须写明到期时刻");
+        assert!(
+            (exp - (now + 60_000)).abs() < 60_000,
+            "本次响应的相对有效期必须压过旧值，实际 {exp}"
+        );
+
+        // 3. 本次响应给了绝对时间 → 绝对时间优先于相对值。
+        let mut account = base.clone();
+        let absolute = now + 7_200_000;
+        assert!(apply_refresh_response(
+            &mut account,
+            &json!({
+                "code": 0,
+                "data": {
+                    "accessToken": "AT2",
+                    "refreshToken": "RT2",
+                    "refreshExpiresAt": absolute,
+                    "refreshExpiresIn": 60,
+                }
+            })
+        ));
+        assert_eq!(account["refreshExpiresAt"].as_i64(), Some(absolute));
+
+        // 4. 两个字段都没有 → 沿用旧值（绝不写成 0/现在）。
+        let mut account = base.clone();
+        assert!(apply_refresh_response(
+            &mut account,
+            &json!({"code": 0, "data": {"accessToken": "AT2", "refreshToken": "RT2"}})
+        ));
+        assert_eq!(
+            account["refreshExpiresAt"].as_i64(),
+            Some(1_600_000_000_000),
+            "没有本次有效期时保留旧值"
+        );
+
+        // 5. `refreshExpiresAt` 非法（负数 / 字符串垃圾）同样退到相对值。
+        for placeholder in [json!(-1), json!("not-a-ts")] {
+            let mut account = base.clone();
+            assert!(apply_refresh_response(
+                &mut account,
+                &json!({
+                    "code": 0,
+                    "data": {
+                        "accessToken": "AT2",
+                        "refreshToken": "RT2",
+                        "refreshExpiresAt": placeholder,
+                        "refreshExpiresIn": 120,
+                    }
+                })
+            ));
+            let exp = account["refreshExpiresAt"]
+                .as_i64()
+                .expect("必须写明到期时刻");
+            assert!(
+                (exp - (now + 120_000)).abs() < 60_000,
+                "非法占位值 {placeholder} 不得压掉本次相对有效期，实际 {exp}"
+            );
+        }
+
+        // 6. `expiresAt: 0`（access token 的占位值）→ 落到 `expiresIn` 上。
+        let mut account = base.clone();
+        assert!(apply_refresh_response(
+            &mut account,
+            &json!({
+                "code": 0,
+                "data": {"accessToken": "AT2", "refreshToken": "RT2", "expiresAt": 0, "expiresIn": 7200}
+            })
+        ));
+        let exp = account["expiresAt"].as_i64().expect("必须写明到期时刻");
+        assert!(
+            (exp - (now + 7_200_000)).abs() < 60_000,
+            "expiresAt=0 必须退到 expiresIn，实际 {exp}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 进程内待落盘凭据（`PENDING_CREDENTIALS`）的生命周期
+    //
+    // 上面 B-3 只覆盖「一次落盘失败 + 紧接着的第二次调用」，本组补的是
+    // **长时间多账号运行**才会暴露的两件事：失效条件是否真的删条目、条目数上界。
+    // -----------------------------------------------------------------------
+
+    /// 落盘失败留下的那一代，**不得**跨重登继续生效。
+    ///
+    /// 场景：第一次续期拿到 AT2/RT2 但落盘失败（缓存以 RT1 为「已消耗」）；用户随后用
+    /// 官方客户端重登，凭据换成第四代。此时缓存的失效条件（调用方手里的 RT 仍是 RT1）
+    /// 不成立，且缓存里的 RT2 也不是盘上那一代 —— 必须**删除**，既不能替换，也不能留着。
+    #[test]
+    fn pending_credentials_do_not_survive_a_relogin() {
+        let identity = "acc-pending-lifecycle-relogin";
+        let prior = json!({
+            "id": identity,
+            "uid": "uid-pending-lifecycle",
+            "variant": "cn",
+            "access_token": "AT1",
+            "refresh_token": "RT1",
+            "expiresAt": now_ms(),
+        });
+        let mut renewed = prior.clone();
+        renewed["access_token"] = json!("AT2");
+        renewed["refresh_token"] = json!("RT2");
+        remember_pending_credentials(identity, "RT1", &renewed);
+        assert!(
+            pending_credentials_store().contains_key(identity),
+            "前置条件：落盘失败后缓存里必须有条目"
+        );
+
+        let mut relogged = prior.clone();
+        relogged["access_token"] = json!("AT-oauth");
+        relogged["refresh_token"] = json!("RT-oauth");
+        assert!(
+            !overlay_pending_credentials(&mut relogged),
+            "重登后的账号不许被上一代的缓存替换"
+        );
+        assert_eq!(relogged["refresh_token"], "RT-oauth", "{relogged}");
+        assert_eq!(relogged["access_token"], "AT-oauth", "{relogged}");
+        assert!(
+            !pending_credentials_store().contains_key(identity),
+            "盘上已是另一代时必须删条目：留着只会在将来误覆盖新登录态"
+        );
+        forget_pending_credentials(identity);
+    }
+
+    /// 条目数上界：**每个账号身份最多 1 条**，不是「每次调用新增一条」。
+    ///
+    /// 键是账号身份（`id` 优先、回退 `uid`），重复失败是整条覆盖。这条钉住「长期保活
+    /// 反复落盘失败也不会让表随调用次数增长」，以及「不同账号互不覆盖」。
+    #[test]
+    fn pending_credentials_are_bounded_to_one_entry_per_account() {
+        let first = "acc-pending-bound-first";
+        let second = "acc-pending-bound-second";
+        for round in 0..20 {
+            let account = json!({
+                "id": first,
+                "uid": "uid-pending-bound",
+                "variant": "cn",
+                "access_token": format!("AT-{round}"),
+                "refresh_token": format!("RT-{round}"),
+            });
+            remember_pending_credentials(first, &format!("consumed-{round}"), &account);
+        }
+        let (entries, consumed) = {
+            let store = pending_credentials_store();
+            (
+                store.keys().filter(|key| key.as_str() == first).count(),
+                store
+                    .get(first)
+                    .map(|pending| pending.consumed_refresh_token.clone()),
+            )
+        };
+        assert_eq!(entries, 1, "同一账号重复失败只能有 1 条");
+        assert_eq!(
+            consumed.as_deref(),
+            Some("consumed-19"),
+            "后一次失败必须整条覆盖前一次（否则会拿更旧的一代去对账）"
+        );
+
+        remember_pending_credentials(second, "consumed-second", &json!({"access_token": "AT-b"}));
+        {
+            let store = pending_credentials_store();
+            assert!(
+                store.contains_key(first) && store.contains_key(second),
+                "键是账号身份：另一个账号不得覆盖第一个"
+            );
+        }
+        forget_pending_credentials(first);
+        forget_pending_credentials(second);
     }
 }

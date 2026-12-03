@@ -61,7 +61,6 @@ describe("sessionPathsTarget 形状（清单 5.1）", () => {
     const target = sessionPathsTarget(makeSession("s1"), "deleteRow");
     expect(target.kind).toBe("sessionPaths");
     expect(target.id).toBe("s1");
-    expect(target.variant).toBe("cn");
     expect(target.deleteRow).toBe(true);
     expect(target.rowGuard).toEqual({ updatedAt: 1_700_000_000_000, deletedAt: 0 });
     expect(target.paths).toEqual([
@@ -139,10 +138,15 @@ describe("sessionPathsTarget 形状（清单 5.1）", () => {
     expect(withoutGuard.rowGuard).toEqual({ updatedAt: 1_700_000_000_000, deletedAt: 0 });
   });
 
-  it("档位归一：未知 / 缺省按国内版，`ai` 原样透传", () => {
-    expect(sessionPathsTarget(makeSession("s1", { variant: "db" }), "deleteRow").variant).toBe("cn");
-    expect(sessionPathsTarget(makeSession("s1", { variant: "" }), "deleteRow").variant).toBe("cn");
-    expect(sessionPathsTarget(makeSession("s1", { variant: "ai" }), "deleteRow").variant).toBe("ai");
+  it("不发 variant：让后端按请求级档位选 root（避免档位错配误报 row-not-found）", () => {
+    // `session.variant` 是归一化后的展示值，拿它去选 root 一旦与实际来源档位不一致，
+    // 软删行会被判 row-not-found（行删不掉，文案还会说「本来就没有数据库行」）。
+    // 请求级 variant 已经绑定了档位，这里省略字段。
+    for (const variant of ["cn", "ai", "db", ""]) {
+      const target = sessionPathsTarget(makeSession("s1", { variant }), "deleteRow");
+      expect("variant" in target).toBe(false);
+      expect(target.variant).toBeUndefined();
+    }
   });
 });
 

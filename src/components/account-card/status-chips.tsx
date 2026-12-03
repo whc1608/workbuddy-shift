@@ -23,6 +23,7 @@ import type {
 
 import { chipClass } from "./chip-class";
 import { credentialChipState, RELOGIN_RECOVERY_HINT } from "./credential-state";
+import { refreshFailureChip } from "./refresh-failure-chip";
 import {
   formatLastUsedAgo,
   formatRateLimitClock,
@@ -240,7 +241,24 @@ export function AccountStatusChips({
     }
   }
 
-  // 9）建议优先使用（有即将到期积分）。
+  // 9）续期未保存（R13 T1.4）：后端 `refresh_failed_reason` 在卡片上的一句话。
+  //    与上面「需重新登录」是两件事：账号多数时候仍然可用（原凭据还在，或新凭据已在内存），
+  //    文案因此不写「失败」而写「未保存」，下一步也不强推重登。
+  const refreshFailure = refreshFailureChip(account);
+  if (refreshFailure) {
+    chips.push({
+      key: "refreshFailed",
+      priority: STATUS_PRIORITY.refreshFailed,
+      detail: refreshFailure.label,
+      node: (
+        <Badge variant="warning" className={chipClass} title={refreshFailure.hint}>
+          {refreshFailure.label}
+        </Badge>
+      ),
+    });
+  }
+
+  // 10）建议优先使用（有即将到期积分）。
   if (creditPriority) {
     chips.push({
       key: "creditPriority",
@@ -259,7 +277,7 @@ export function AccountStatusChips({
     });
   }
 
-  // 10）多端在用汇总（非紧凑，纯信息）。
+  // 11）多端在用汇总（非紧凑，纯信息）。
   if (!compact && activeProductCount >= 2) {
     chips.push({
       key: "multiTool",

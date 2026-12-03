@@ -77,9 +77,20 @@ pub fn update_account_display(account_id: String, patch: Value) -> Result<Value,
 }
 
 /// POST /api/oauth/start —— 发起 OAuth 扫码登录（`variant` 缺省国内版）。
+///
+/// `reloginAccountId`（R13 T1.4）是**加法式**参数：缺省时行为与改造前逐字一致
+/// （采集成功后按 uid 合并入库）；带上它 = 原位重登，采到的凭据写回该账号记录，
+/// UID / 档位与目标不一致由 core 拒写。
 #[tauri::command]
-pub async fn oauth_start(variant: Option<String>) -> Result<Value, String> {
-    oauth::oauth_start(WbVariant::parse(variant.as_deref())).await
+pub async fn oauth_start(
+    variant: Option<String>,
+    relogin_account_id: Option<String>,
+) -> Result<Value, String> {
+    let variant = WbVariant::parse(variant.as_deref());
+    match relogin_account_id.as_deref() {
+        Some(account_id) => oauth::oauth_start_relogin(variant, account_id).await,
+        None => oauth::oauth_start(variant).await,
+    }
 }
 
 /// GET /api/oauth/status —— 轮询采集结果（档位取发起时记录，无需传参）。

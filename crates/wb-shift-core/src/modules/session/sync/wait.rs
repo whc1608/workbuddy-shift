@@ -48,6 +48,10 @@ pub(in crate::modules::session) fn read_member_status(
 /// 不反向传导取消归档；缺列、NULL、`working` 与未知值一律不授权。目标停在 `active`
 /// 时授权（历史中断残留的副本进程早已不在），代价是无法区分「真的在用」——见常量
 /// 注释里的取舍说明。
+///
+/// 两个状态都是**从库里读出来的裸文本**，比较一律走 [`status_matches`]（`trim` + 大小写
+/// 不敏感）：真实库的列默认值是 `'Completed'`（大写 C），按字面量比较会把它当成未知状态，
+/// 于是「来源已归档、目标 `Completed`」这一对永远传不过去，而且没有任何报错。
 pub(in crate::modules::session) fn archive_qualifies(
     source: &SessionStatus,
     target: &SessionStatus,
@@ -55,13 +59,13 @@ pub(in crate::modules::session) fn archive_qualifies(
     let SessionStatus::Present(Some(source_status)) = source else {
         return false;
     };
-    if source_status != SESSION_STATUS_ARCHIVED {
+    if !status_matches(source_status, &[SESSION_STATUS_ARCHIVED]) {
         return false;
     }
     let SessionStatus::Present(Some(target_status)) = target else {
         return false;
     };
-    ARCHIVE_TARGET_TERMINAL_STATUSES.contains(&target_status.as_str())
+    status_matches(target_status, &ARCHIVE_TARGET_TERMINAL_STATUSES)
 }
 
 /// 来源会话是否「已经结束」到可以把末条 `incomplete` 归一的程度。
@@ -76,9 +80,7 @@ pub(in crate::modules::session) fn source_settled_for_normalize(
     cid: &str,
 ) -> bool {
     match read_member_status(paths, cid) {
-        Ok(SessionStatus::Present(Some(status))) => SETTLED_ROW_STATUSES
-            .iter()
-            .any(|settled| status.trim().eq_ignore_ascii_case(settled)),
+        Ok(SessionStatus::Present(Some(status))) => status_matches(&status, &SETTLED_ROW_STATUSES),
         Ok(SessionStatus::Present(None) | SessionStatus::Absent | SessionStatus::Unsupported)
         | Err(_) => false,
     }

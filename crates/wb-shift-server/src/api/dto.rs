@@ -31,6 +31,10 @@ pub(crate) struct SwitchRequest {
     pub(crate) copy_session_ids: Vec<String>,
     /// `[{groupId, previewToken, mode}]`，具体形状由 `session::parse_sync_selections` 校验。
     pub(crate) sync_selections: Option<Value>,
+    /// 认领后补齐归档（issue #61 方案 2）：缺省 / `null` / `false` 都保持原语义。
+    ///
+    /// 与 Tauri command 的 `archiveClaimed` 同名同义（`check-api-contract` 逐字校验）。
+    pub(crate) archive_claimed: Option<bool>,
 }
 
 impl Default for SwitchRequest {
@@ -42,15 +46,32 @@ impl Default for SwitchRequest {
             share_sessions: false,
             copy_session_ids: Vec::new(),
             sync_selections: None,
+            // 缺省即关闭：不替用户归档，也不会因此改动目标账号的会话状态。
+            archive_claimed: None,
         }
     }
 }
 
-/// 只带档位的请求体（`import-local` / `oauth/start`），body 可缺省。
+/// 只带档位的请求体（`import-local`），body 可缺省。
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct VariantRequest {
     pub(crate) variant: Option<String>,
+}
+
+/// `POST /api/oauth/start`（body 可缺省）。
+///
+/// 为什么单独一个 DTO 而不是复用 [`VariantRequest`]：`reloginAccountId`（R13 T1.4）只对
+/// 登录有意义，`import-local` 收到它没有语义。`check-api-contract.mjs` 要求 DTO 字段与
+/// Tauri 命令参数**逐字一致**，共用 DTO 会逼着 `import_local` 也接受这个参数。
+///
+/// 两个字段都是可选：缺省 = 首次添加账号，行为与改造前逐字一致。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct OAuthStartRequest {
+    pub(crate) variant: Option<String>,
+    /// 原位重登的目标账号 id；缺省 = 首次添加。
+    pub(crate) relogin_account_id: Option<String>,
 }
 
 /// `POST /api/delete`。
@@ -188,6 +209,10 @@ pub(crate) struct CopySessionsRequest {
     ///
     /// 缺省 false = fail-closed：坏行照旧拒绝，客户端不会在用户不知情时丢记录。
     pub(crate) drop_damaged_lines: bool,
+    /// 用户**显式勾选**的迁移项（issue #59）：命中的会话改归属、保留原 id。
+    ///
+    /// 缺省为空 = 全部按复制处理（与改造前逐字一致）。
+    pub(crate) migrate_session_ids: Vec<String>,
 }
 
 /// `POST /api/sessions/copy-cross`。
@@ -203,6 +228,21 @@ pub(crate) struct CopySessionsCrossRequest {
     pub(crate) copy_memory: bool,
     /// 显式允许跳过拦路的中间坏行（issue #45）：只由二次确认框的「跳过并继续」传 true。
     pub(crate) drop_damaged_lines: bool,
+    /// 用户**显式勾选**的迁移项（issue #59）：命中的会话改归属、保留原 id。
+    ///
+    /// 缺省为空 = 全部按复制处理（与改造前逐字一致）。
+    pub(crate) migrate_session_ids: Vec<String>,
+}
+
+/// `POST /api/sessions/copy-preview`。
+///
+/// `source_account_id` 缺省表示来源是当前登录账号（同档）；显式给出时按跨档入口处理。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct PreviewSessionCopyRequest {
+    pub(crate) source_account_id: Option<String>,
+    pub(crate) target_account_id: String,
+    pub(crate) session_ids: Vec<String>,
 }
 
 /// `POST /api/session-links/preview`。
@@ -376,6 +416,27 @@ pub(crate) struct SessionGroupPruneRequest {
 pub(crate) struct SessionLinkRepairRequest {
     pub(crate) client: String,
     pub(crate) variant_scope: Option<String>,
+}
+
+/// `POST /api/session-links/legacy-import/preview` 与 `.../dismiss`。
+///
+/// 与 Tauri command `legacy_link_import_preview` / `legacy_link_import_dismiss` 的参数
+/// 逐字一致（只有一个 `client`）：本轮只导 WorkBuddy，其它客户端由 core 明确拒绝。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LegacyLinkImportScopeRequest {
+    pub(crate) client: String,
+}
+
+/// `POST /api/session-links/legacy-import/apply`。
+///
+/// `importUnrecoverable` 决定是否连「历史进度不可恢复」的组一起导入（成员关系照旧保留）；
+/// 与 Tauri command `legacy_link_import_apply` 的参数逐字一致。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LegacyLinkImportApplyRequest {
+    pub(crate) client: String,
+    pub(crate) import_unrecoverable: bool,
 }
 
 /// `POST /api/session-groups/copy-linked`。

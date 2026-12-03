@@ -22,7 +22,7 @@ mod wait;
 pub(crate) use liveness::group_any_alive;
 pub(in crate::modules::session) use plan::*;
 pub(in crate::modules::session) use preview::{
-    live_preview_binding, member_row_owned_by, session_row_info,
+    live_preview_binding, member_row_owned_by, session_row_info, PreviewInput, Side,
 };
 pub use preview::{session_links_preview, session_links_preview_cross};
 // 单测注入入口：生产路径走公开预览入口，这里只为 `session::tests` 转出。

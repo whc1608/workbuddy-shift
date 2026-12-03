@@ -329,7 +329,30 @@ pub(in crate::modules::session) fn validated_target_body_path(
 ///
 /// 全过程只读目标、只写备份目录；任何一步失败都返回 Err，调用方必须零写入
 /// （不碰目标正文、不改数据库、不提交基线）。`operation_id` 由生命周期记录预分配。
-#[allow(clippy::too_many_arguments)] // 与 rotate.rs 同口径：参数都是本次备份的显式输入
+///
+/// # 为什么这里允许 `too_many_arguments`（8 个参数）
+///
+/// **理由**：这 8 个是本次备份**清单的内容**：`paths` + `variant` 决定备份目录
+/// （`sync_backup_dir(paths, variant, operation_id)`），`operation_id` 是预分配的操作标识，
+/// `plan` 提供待写入正文与目标快照摘要（两份备份文件各校验一根摘要），`target_body_path`
+/// 是「覆盖前正文」的来源，`new_updated_at` / `new_baseline_ref` / `last_synced_at` 是
+/// 写进清单、恢复时必须原样读回的三项结果。参数与 `SyncBackupManifest` 的字段一一对应，
+/// 包成结构体等于再抄一遍清单；生产调用点只有 1 处（`exec/write_replay.rs` 的写入准备）。
+///
+/// **影响**：`new_updated_at` 与 `last_synced_at` 是**相邻同类型**的 `i64` 毫秒时间戳，
+/// 写反后清单本身是自洽的（都只是数字），但恢复到一半时「这次写入到底有没有生效」的判定
+/// 会拿到另一个时间——最坏情况是把「已经写成功」判成「没写」，重放一次正文写入（内容幂等，
+/// 但会多留一份备份，且用户看到多一次写盘）。`target_body_path` 与
+/// `plan.target_member.session_id` 不一致时由恢复侧的 `validated_target_body_path` 挡住。
+/// 兜底：`session/tests/exec.rs` 的备份/恢复用例逐字段断言清单内容（含两个时间戳），
+/// 时间写反就是断言不等。
+///
+/// **后续计划**：清单再加字段（例如本次写入的正文摘要）时，把 `new_updated_at` /
+/// `last_synced_at` / `new_baseline_ref` 三项收成 `ManifestTimes`——它们同属「这次写入的结果」
+/// 那一组，从此不再以裸 `i64` 相邻出现，本 allow 即可删除。
+///
+/// **登记位置**：本段注释 + `AGENTS.md` 第 9 节「已登记例外索引」表。
+#[allow(clippy::too_many_arguments)]
 pub(in crate::modules::session) fn create_sync_backup(
     paths: &SessionPaths,
     variant: WbVariant,

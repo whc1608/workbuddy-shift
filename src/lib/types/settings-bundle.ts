@@ -16,8 +16,13 @@ import type { AutoRotateConfig, CheckinConfig, RateLimitConfig, TravelConfig } f
 /** 允许打包的四份配置的键；顺序与 core 的 `SETTINGS_BUNDLE_KEYS` 一致。 */
 export type SettingsBundleKey = "checkin" | "travel" | "rotate" | "rateLimit";
 
-/** 导入时严格比对的版本号（与 core 的 `SETTINGS_BUNDLE_VERSION` 同步）。 */
-export const SETTINGS_BUNDLE_VERSION = 1;
+/** 与 core 的 `SETTINGS_BUNDLE_VERSION` 同步：**当前导出写出的版本**。
+ *
+ * 导入侧接受 1–2（`1` = 0.7.4 及更早：`checkin.keepalive_days` 的 `0` 是旧语义「每轮全量
+ * 轮换」，导入时由 core 迁成 7 天；`2` = 当前版本，`0` 是用户显式「关闭后台保活」）。
+ * 因此「能不能导入」**不要**拿它做相等比较——允许的是一张版本表，不是单一版本。
+ */
+export const SETTINGS_BUNDLE_VERSION = 2;
 
 /** 一份完整的设置包。导出总是四份齐全；导入允许只带其中几份。 */
 export interface SettingsBundle {

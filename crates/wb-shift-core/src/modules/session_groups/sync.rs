@@ -15,7 +15,29 @@ pub fn preview_pair(
 }
 
 /// Sync one explicit pair. The existing kernel revalidates the namespace/group/member/content token.
-#[allow(clippy::too_many_arguments)] // 参数都是本次同步的显式输入（与 rotate.rs 同口径）
+///
+/// # 为什么这里允许 `too_many_arguments`（8 个参数）
+///
+/// **理由**：这 8 个就是「一次显式配对同步」的**请求面**，而且是三个宿主逐字段对齐的那一层：
+/// `src-tauri/src/commands/groups.rs::sync_session_group_pair`（camelCase IPC 参数）、
+/// `crates/wb-shift-server/src/api/handlers/groups.rs`（HTTP DTO）各有一份同名同序的映射，
+/// 本函数是它们的落点。宿主的职责就是「解析 + 校验 + 透传」，再引入参数结构体等于把同一份
+/// 字段清单抄第三遍，且客户端的同步方向要跨两台映射才能读出来。
+///
+/// **影响**：`source_member_id` 与 `target_member_id` 是**相邻同类型** `&str`，写反了编译
+/// 通过、行为反了——`run_pair_sync` 会按 context 把「目标」当来源写正文，等于用另一侧内容
+/// **覆盖用户正在用的那份会话**，是本函数唯一不可接受的错法。`group_id` 也是 `&str`，与两者
+/// 隔开一位，不至于混；`preview_token` 与 `mode` 相邻同类型，写反通常是快速失败（凭据解析
+/// 不出来 → 报「缺少会话同步预览凭据」），但错误文案会指错方向。兜底：`resolve_pair` 会按
+/// `(group_id, source, target)` 复核两个成员确实属于该组且方向合法；`parse_selection` 用词表
+/// 白名单校验 mode；`session_groups/tests/*` 的配对同步用例断言正文写入方向与目标侧内容。
+///
+/// **后续计划**：不为了省参数改 IPC 形状。若配对请求将来要支持「多目标」（现在一次一对），
+/// 那时把 `(preview_token, mode)` 收成 `PairSelectionInput`、成员三件套收成 `PairTarget`，
+/// 三端一起改，这条 allow 自然消失。
+///
+/// **登记位置**：本段注释 + `AGENTS.md` 第 9 节「已登记例外索引」表。
+#[allow(clippy::too_many_arguments)]
 pub fn sync_pair(
     client: SessionClient,
     scope: Option<WbVariant>,
@@ -475,6 +497,64 @@ pub(super) fn settle_editor_window(
     }
 }
 
+/// 同步执行段失败的作用域。
+///
+/// 跨组批量（[`sync_all_safe`](super::sync_all::sync_all_safe)）靠它区分两件完全不同的事：
+/// 「这一个副本没做成，换下一个」与「共享资源坏了，再试也是同一个失败」。单组入口只把
+/// [`PairSyncFailure::message`] 转成字符串上抛，所以这里的作用域不会改变任何既有文案。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SyncFailureScope {
+    /// 目标级：该目标自己的写盘 / 判定失败。别的目标不受影响。
+    Target,
+    /// 批次级：存储、锁、宿主运行态、档位能力等**共享**前置条件不成立；继续只会在坏状态上叠加。
+    Batch,
+}
+
+/// [`run_pair_sync_scoped`] 的失败：作用域 + 原样保留给用户的文案。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PairSyncFailure {
+    pub(super) scope: SyncFailureScope,
+    pub(super) message: String,
+}
+
+impl PairSyncFailure {
+    /// 目标级失败（只影响这一个副本）。
+    fn target(message: impl Into<String>) -> Self {
+        Self {
+            scope: SyncFailureScope::Target,
+            message: message.into(),
+        }
+    }
+
+    /// 批次级失败（共享前置条件不成立）。
+    fn batch(message: impl Into<String>) -> Self {
+        Self {
+            scope: SyncFailureScope::Batch,
+            message: message.into(),
+        }
+    }
+}
+
+/// 会话内核（`sync_sessions_cross` / `sync_selected_in*` / `sync_selected_db`）返回 `Err`
+/// 时的分档规则。
+///
+/// **为什么内核的 `Err` 基本是批次级**：三个内核都先把**单个目标的写盘失败**收进报告的
+/// `errors[]`，然后照常返回 `Ok`（见 `session::run::sync_sessions_cross_at` 与
+/// `vscode_session_sync::sync_selected_in_filtered`）。`Err` 只出现在前置条件不成立时，
+/// 而这些前置条件里只有 `SESSION_COPY_APP_RUNNING` 是**按目标账号**判定的：目标正好是
+/// App 当前登录账号 → 拒绝写这一个（写入会被运行中的实例覆盖），换一个账号仍然安全。
+///
+/// 其余前置条件（档位不支持、账号缺 uid、双档操作锁被占、关系表不可用、登录态读不到）
+/// 与具体目标无关，继续执行只会重复同一句失败，所以按批次级停下。
+pub(super) fn classify_kernel_failure(error: String) -> PairSyncFailure {
+    if error.trim() == session::SESSION_COPY_APP_RUNNING {
+        PairSyncFailure::target(error)
+    } else {
+        PairSyncFailure::batch(error)
+    }
+}
+
+/// 单对同步（宿主边界用）：只上抛文案，作用域丢弃——符合「单个请求，成败二分」的语义。
 pub(super) fn run_pair_sync(
     client: SessionClient,
     scope: Option<WbVariant>,
@@ -482,16 +562,36 @@ pub(super) fn run_pair_sync(
     selections: &[SyncSelection],
     editor_prepared: bool,
 ) -> Result<Value, String> {
+    run_pair_sync_scoped(client, scope, pair, selections, editor_prepared)
+        .map_err(|failure| failure.message)
+}
+
+/// 单对同步（跨组批量用）：额外把失败的作用域带给编排层，便于「换下一个」还是「整批停下」。
+///
+/// 与 [`run_pair_sync`] 是同一份实现：只有一处写入路径，不存在第二套判据。
+pub(super) fn run_pair_sync_scoped(
+    client: SessionClient,
+    scope: Option<WbVariant>,
+    pair: &PairContext,
+    selections: &[SyncSelection],
+    editor_prepared: bool,
+) -> Result<Value, PairSyncFailure> {
     let paths = client.store_paths();
     let report = match client {
         SessionClient::Workbuddy => {
-            session::sync_sessions_cross(&pair.source_account, &pair.target_account, selections)?
+            session::sync_sessions_cross(&pair.source_account, &pair.target_account, selections)
+                .map_err(classify_kernel_failure)?
         }
         SessionClient::CodebuddyIde => {
-            let variant = scope.ok_or_else(|| "CodeBuddy IDE 缺少档位".to_string())?;
-            let _operation_lock = session_link::try_acquire_client_ops_lock(&paths)?;
+            let variant = scope.ok_or_else(|| PairSyncFailure::batch("CodeBuddy IDE 缺少档位"))?;
+            // 客户端操作锁是**共享**资源：抢不到就代表此刻有别的会话操作在跑。
+            let _operation_lock = session_link::try_acquire_client_ops_lock(&paths)
+                .map_err(PairSyncFailure::batch)?;
+            // IDE 不参与「关闭并重开」生命周期：运行中的实例会用内存态覆盖磁盘，与目标无关。
             if ide_flavor(variant).is_running() {
-                return Err("检测到 CodeBuddy IDE 正在运行，请先完全退出后再同步会话。".to_string());
+                return Err(PairSyncFailure::batch(
+                    "检测到 CodeBuddy IDE 正在运行，请先完全退出后再同步会话。",
+                ));
             }
             if group_is_in_db(pair) {
                 // 新库通道：单份 JSONL 的追加 / 替换，判定与凭据仍走同一份内核。
@@ -500,11 +600,12 @@ pub(super) fn run_pair_sync(
                     &pair.source.uid,
                     &pair.target_account,
                     selections,
-                )?
+                )
+                .map_err(classify_kernel_failure)?
             } else {
                 let root = client
                     .data_root()
-                    .ok_or_else(|| "未找到 CodeBuddy IDE 会话数据目录".to_string())?;
+                    .ok_or_else(|| PairSyncFailure::batch("未找到 CodeBuddy IDE 会话数据目录"))?;
                 vscode_session_sync::sync_selected_in_for_variant(
                     CODEBUDDY_IDE_STORE,
                     &root,
@@ -513,18 +614,20 @@ pub(super) fn run_pair_sync(
                     &pair.target_account,
                     selections,
                     variant,
-                )?
+                )
+                .map_err(classify_kernel_failure)?
             }
         }
         SessionClient::VscodeExt => {
-            let _operation_lock = session_link::try_acquire_client_ops_lock(&paths)?;
+            let _operation_lock = session_link::try_acquire_client_ops_lock(&paths)
+                .map_err(PairSyncFailure::batch)?;
             // `editor_prepared` = 调用方已在生命周期窗口内处理过编辑器（已关闭或本来未运行）。
             if !editor_prepared && vscode_ext::is_vscode_running() {
-                return Err(VSCODE_SYNC_RUNNING_HINT.to_string());
+                return Err(PairSyncFailure::batch(VSCODE_SYNC_RUNNING_HINT));
             }
             let root = client
                 .data_root()
-                .ok_or_else(|| "未找到 VS Code 插件会话数据目录".to_string())?;
+                .ok_or_else(|| PairSyncFailure::batch("未找到 VS Code 插件会话数据目录"))?;
             vscode_session_sync::sync_selected_in(
                 VSCODE_STORE,
                 &root,
@@ -532,17 +635,19 @@ pub(super) fn run_pair_sync(
                 &pair.source.uid,
                 &pair.target_account,
                 selections,
-            )?
+            )
+            .map_err(classify_kernel_failure)?
         }
         SessionClient::Jetbrains => {
-            let _operation_lock = session_link::try_acquire_client_ops_lock(&paths)?;
+            let _operation_lock = session_link::try_acquire_client_ops_lock(&paths)
+                .map_err(PairSyncFailure::batch)?;
             // `editor_prepared` 语义与 VS Code 侧相同：窗口内已关闭，或本来没运行。
             if !editor_prepared && !jetbrains::running_plugin_ide_labels().is_empty() {
-                return Err(JETBRAINS_SYNC_RUNNING_HINT.to_string());
+                return Err(PairSyncFailure::batch(JETBRAINS_SYNC_RUNNING_HINT));
             }
-            let root = client
-                .data_root()
-                .ok_or_else(|| "未找到 JetBrains CodeBuddy 插件的会话数据目录".to_string())?;
+            let root = client.data_root().ok_or_else(|| {
+                PairSyncFailure::batch("未找到 JetBrains CodeBuddy 插件的会话数据目录")
+            })?;
             vscode_session_sync::sync_selected_in(
                 JETBRAINS_STORE,
                 &root,
@@ -550,20 +655,64 @@ pub(super) fn run_pair_sync(
                 &pair.source.uid,
                 &pair.target_account,
                 selections,
-            )?
+            )
+            .map_err(classify_kernel_failure)?
         }
     };
-    Ok(json!({
+    Ok(pair_sync_report(
+        client,
+        &pair.group.id,
+        &pair.source.member_id,
+        &pair.target.member_id,
+        &report,
+    ))
+}
+
+/// 单对同步报告的字段重整：把内核报告投影成宿主可读的同形报告。
+///
+/// 只做**原样搬运**：`recoveryKind` 的判定在 `session::run::recovery_report_fields` 里
+/// 定义一次，这一层不重新判 blocking/retryable（否则两套口径必然分叉）。内核没给该字段时
+/// （插件内核只有 `needsRecovery`、旧版本也没有）不补——前端按 `blocking` 保守回退。
+pub(super) fn pair_sync_report(
+    client: SessionClient,
+    group_id: &str,
+    source_member_id: &str,
+    target_member_id: &str,
+    inner: &Value,
+) -> Value {
+    let mut report = json!({
         "client": client.as_str(),
-        "groupId": pair.group.id,
-        "sourceMemberId": pair.source.member_id,
-        "targetMemberId": pair.target.member_id,
-        "synced": report.get("synced").cloned().unwrap_or(json!([])),
-        "skipped": report.get("skipped").cloned().unwrap_or(json!([])),
-        "errors": report.get("errors").cloned().unwrap_or(json!([])),
-        "needsRecovery": report.get("needsRecovery").cloned().unwrap_or(json!(false)),
-        "temporaryFiles": report.get("temporaryFiles").cloned().unwrap_or(json!([])),
-    }))
+        "groupId": group_id,
+        "sourceMemberId": source_member_id,
+        "targetMemberId": target_member_id,
+        "synced": inner.get("synced").cloned().unwrap_or(json!([])),
+        "skipped": inner.get("skipped").cloned().unwrap_or(json!([])),
+        "errors": inner.get("errors").cloned().unwrap_or(json!([])),
+        "needsRecovery": inner.get("needsRecovery").cloned().unwrap_or(json!(false)),
+        "temporaryFiles": inner.get("temporaryFiles").cloned().unwrap_or(json!([])),
+    });
+    carry_recovery_kind(&mut report, inner);
+    report
+}
+
+/// 把已判好的 `recoveryKind` 搬到聚合结果上（缺省不补、不重算）。
+///
+/// 合并规则是**单调的**：`blocking` 一旦出现就粘住——必须人工处理的现场不能被后面的
+/// 可重试项盖掉（否则批量结果会把「需要人看」说成「会自动重试」）。这条规则只是对
+/// 已判结论取最强值，`blocking` / `retryable` 本身的判据仍然只有 `session::run` 一处。
+pub(super) fn carry_recovery_kind(into: &mut Value, item: &Value) {
+    let Some(kind) = item.get("recoveryKind").and_then(Value::as_str) else {
+        return;
+    };
+    // 与 `merge_sync_report` 同口径的防御：汇总槽位可能不是对象（初始化 schema 漂移），
+    // 这里静默跳过而不是 panic。
+    if !into.is_object() {
+        return;
+    }
+    if into.get("recoveryKind").and_then(Value::as_str) == Some(session::RECOVERY_KIND_BLOCKING) {
+        return;
+    }
+    into["recoveryKind"] = json!(kind);
 }
 
 pub(super) fn parse_selection(
@@ -585,6 +734,9 @@ pub(super) fn parse_selection(
 }
 
 pub(super) fn merge_sync_report(into: &mut Value, item: Value) {
+    // 语气分级随 `needsRecovery` 一起归并：子报告已判好的细分原样合并，本层不重算。
+    // 放在解构之前是因为下面的 `let Value::Object(combined) = into` 会把 `into` 移走。
+    carry_recovery_kind(into, &item);
     let Value::Object(combined) = into else {
         return;
     };

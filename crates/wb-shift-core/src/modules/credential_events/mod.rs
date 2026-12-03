@@ -29,7 +29,9 @@
 //! # 与 `refresh_outcome` 的关系
 //!
 //! `action` 的取值与 `refresh::refresh_outcome` 同名（`adopted` / `kept_plaintext` /
-//! `skipped_encrypted` / `refreshed`），不要让两套词表各漂各的。
+//! `skipped_encrypted` / `refreshed` / `persist_failed`），不要让两套词表各漂各的。
+//! `persist_failed`（issue #202）是**续期成功但没落盘**：它既不能算进 `refreshed`
+//! （会掩盖「账号下次要重新登录」），也不是 `refresh_failed`（账号没失效）。
 
 use serde_json::{json, Value};
 use std::io::Write;
@@ -61,6 +63,13 @@ pub const ACTION_SKIPPED_ENCRYPTED: &str = "skipped_encrypted";
 pub const ACTION_REFRESHED: &str = "refreshed";
 /// 刷新失败（只记需要用户处置的类别，暂时失败不记，避免噪声）。
 pub const ACTION_REFRESH_FAILED: &str = "refresh_failed";
+/// 续期成功、但新凭据**没能写进账号库**（issue #202）。
+///
+/// 与 [`ACTION_REFRESHED`] 分开记：一次「服务端已轮换、本地没落盘」的续期**不能计进
+/// 成功**（否则诊断会把「账号下次要重新登录」显示成一切正常），也不能记成
+/// [`ACTION_REFRESH_FAILED`]（账号本身没失效，是本地写不进去）。诊断包的 outcome 计数
+/// 直接按这个取值给出「未计入成功的次数」。
+pub const ACTION_PERSIST_FAILED: &str = "persist_failed";
 /// 首次识别到加密信封（可选，同一次决策只记一条主 action）。
 pub const ACTION_ENVELOPE_DETECTED: &str = "envelope_detected";
 /// R6-06：解密成功。
@@ -69,12 +78,13 @@ pub const ACTION_DECRYPT_OK: &str = "decrypt_ok";
 pub const ACTION_DECRYPT_FAILED: &str = "decrypt_failed";
 
 /// 全部 action 取值（白名单，顺序固定用于文档与单测）。
-pub const ACTIONS: [&str; 8] = [
+pub const ACTIONS: [&str; 9] = [
     ACTION_ADOPTED,
     ACTION_KEPT_PLAINTEXT,
     ACTION_SKIPPED_ENCRYPTED,
     ACTION_REFRESHED,
     ACTION_REFRESH_FAILED,
+    ACTION_PERSIST_FAILED,
     ACTION_ENVELOPE_DETECTED,
     ACTION_DECRYPT_OK,
     ACTION_DECRYPT_FAILED,
@@ -86,6 +96,8 @@ pub const REASON_OK: &str = "ok";
 pub const REASON_MISSING_REFRESH_TOKEN: &str = "missing_refresh_token";
 /// 刷新被服务端拒绝（refresh token 已吊销 / 过期）。
 pub const REASON_INVALID_GRANT: &str = "invalid_grant";
+/// 账号库写入失败（磁盘满 / 权限 / 被占用）：续期结果没能落盘（issue #202）。
+pub const REASON_ACCOUNT_WRITE_FAILED: &str = "account_write_failed";
 /// R6-06：客户端原生绑定不可用（未安装 / binding 改名 / fuse 禁用）。
 pub const REASON_DECRYPT_BINDING_MISSING: &str = "decrypt_binding_missing";
 /// R6-06：信封 `keyId` 与本机派生 key 不匹配。
@@ -100,10 +112,11 @@ pub const REASON_PLATFORM_DISABLED: &str = "platform_disabled";
 pub const REASON_SWITCH_DISABLED: &str = "switch_disabled";
 
 /// 全部 reason 取值（白名单，顺序固定用于文档与单测）。
-pub const REASONS: [&str; 9] = [
+pub const REASONS: [&str; 10] = [
     REASON_OK,
     REASON_MISSING_REFRESH_TOKEN,
     REASON_INVALID_GRANT,
+    REASON_ACCOUNT_WRITE_FAILED,
     REASON_DECRYPT_BINDING_MISSING,
     REASON_DECRYPT_KEY_MISMATCH,
     REASON_DECRYPT_GCM_FAILED,
@@ -509,12 +522,16 @@ mod tests {
             "kept_plaintext",
             "skipped_encrypted",
             "refreshed",
+            // issue #202：续期成功但没落盘，诊断包按这一档给出「未计入成功」的次数。
+            "persist_failed",
         ] {
             assert!(
                 ACTIONS.contains(&outcome),
                 "`{outcome}` 必须同时是凭据事件的 action 取值"
             );
         }
+        // 新 action 必须配一个白名单里的 reason，否则 `record_at` 会静默丢弃它。
+        assert!(REASONS.contains(&REASON_ACCOUNT_WRITE_FAILED));
     }
 
     /// 窗口内同键 5 次：只有 1 行，`count=5`，`ts` 停在第一次（窗口锚点不滑动）。

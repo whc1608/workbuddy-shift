@@ -28,11 +28,16 @@ pub(in crate::modules::session) fn ensure_session_copy_supported(
 /// `resolve_source_paths` 用于恢复未完成的**跨档**操作时解析其源档数据根；
 /// 同档入口传 [`SessionPaths::for_variant`]，跨档入口可注入与两条 side 一致的映射，
 /// 单测由此避免触碰真实目录。
+///
+/// `migrate_ids` 是本次请求里**用户显式勾选的迁移项**（issue #59）：命中且资格仍成立的
+/// 会话改走 [`migrate_one_session`]（改归属、保留原 id），其余照旧复制。传空切片时行为
+/// 与改造前逐字一致——这是"默认仍是复制"的实现点。
 pub(in crate::modules::session) fn run_copy(
     source: &CopySide<'_>,
     target: &CopySide<'_>,
     session_ids: &[String],
     options: CopyOptions,
+    migrate_ids: &[String],
     is_app_running: impl Fn(WbVariant) -> bool,
     resolve_source_paths: impl Fn(WbVariant) -> SessionPaths,
 ) -> Result<Value, String> {
@@ -92,6 +97,8 @@ pub(in crate::modules::session) fn run_copy(
 
     let mut copied: Vec<Value> = Vec::new();
     let mut already_linked: Vec<Value> = Vec::new();
+    // 主动迁移成功项（issue #59）：与复制分开上报，前端才能说清"搬过去了"而不是"复制了"。
+    let mut migrated: Vec<Value> = Vec::new();
     let mut errors: Vec<Value> = Vec::new();
     // 可「显式忽略」的失败（账本写入）：前端据此给「仍然复制」按钮。
     let mut aux_failed: Vec<Value> = Vec::new();
@@ -107,7 +114,14 @@ pub(in crate::modules::session) fn run_copy(
         }
     } else {
         for cid in session_ids {
-            match copy_one_session(&context, cid) {
+            // 用户显式勾选迁移的那几条走迁移；其余（含未勾选、云端行、资格失效）
+            // 一律回落复制，绝不静默改语义。
+            let outcome = if migrate_ids.iter().any(|id| id == cid) {
+                migrate_one_session(&context, cid)
+            } else {
+                copy_one_session(&context, cid)
+            };
+            match outcome {
                 Ok(CopyOutcome::Copied {
                     new_id,
                     group_id,
@@ -154,11 +168,35 @@ pub(in crate::modules::session) fn run_copy(
                 Ok(CopyOutcome::AlreadyLinked {
                     session_id,
                     group_id,
+                    claim,
                 }) => already_linked.push(json!({
                     "id": cid,
                     "sessionId": session_id,
                     "groupId": group_id,
+                    // 新增字段（纯增量）：`existing` = 本来已关联，`claimedNow` = 本次新认领。
+                    // 旧前端忽略它即可；归档补齐（issue #61）只对后者生效。
+                    "claim": claim.as_str(),
                 })),
+                Ok(CopyOutcome::Migrated {
+                    session_id,
+                    group_id,
+                    backup,
+                    cleanup_state,
+                    cleanup_error,
+                }) => {
+                    let mut item = json!({
+                        // 迁移不改 id：`id` 与 `sessionId` 相同，前端明确展示"原账号不再显示"。
+                        "id": cid,
+                        "sessionId": session_id,
+                        "groupId": group_id,
+                        "backup": backup,
+                        "cleanupState": cleanup_state,
+                    });
+                    if let Some(error) = cleanup_error {
+                        item["cleanupError"] = json!(error);
+                    }
+                    migrated.push(item);
+                }
                 Err(error) => {
                     // 账本写入失败是唯一带「显式忽略」出口的失败：报告里点明可忽略，
                     // 前端据此给「仍然复制（不带用量与中断记录）」按钮。
@@ -180,6 +218,10 @@ pub(in crate::modules::session) fn run_copy(
         "copied": copied,
         "alreadyLinked": already_linked,
     });
+    // 只有本次真的迁移了才出现该字段（旧调用方看不到新字段，报告形状逐字兼容）。
+    if !migrated.is_empty() {
+        report["migrated"] = json!(migrated);
+    }
     // 跨档复制在报告里带两侧档位；同档报告保持原字段（逐字不变）。
     if source.variant != target.variant {
         report["sourceVariant"] = json!(source.variant.as_str());
@@ -211,6 +253,10 @@ pub(in crate::modules::session) fn run_copy(
     // 维护可能补清成功：成功项上的 pending 路径必须改写成 null，避免虚假可还原位置。
     report["temporaryFiles"] = json!(session_backup::maintain(target.paths, target.variant));
     if let Some(items) = report.get_mut("copied").and_then(Value::as_array_mut) {
+        reconcile_reported_cleanup(items);
+    }
+    // 迁移项同口径：维护可能已补清成功，待清理路径不能留成"可还原位置"。
+    if let Some(items) = report.get_mut("migrated").and_then(Value::as_array_mut) {
         reconcile_reported_cleanup(items);
     }
     // 置顶状态不在 `sessions` 表里，得单独同步（见 `copy/pinned.rs`）。复制与「已关联」
@@ -306,6 +352,32 @@ fn mark_aux_skipped_for_requests(
     }
 }
 
+/// 「已关联」的两种来源：区别就是 issue #61 的安全边界。
+///
+/// - `Existing`：关联主表里**本来就有**这一对（`resolve_target` 命中）——今天就是这个语义，
+///   本次什么都没改，用户早就知道它们是同一条会话。
+/// - `ClaimedNow`：本次调用才把目标账号里那份「内容完全相同但从未关联」的既有会话
+///   **认领**进组（`find_same_content_session` + `link_existing_member`）。
+///
+/// 只有 `ClaimedNow` 的会话对允许在切号确认页勾选时补齐归档：用户这次的动作就是
+/// 「把这条会话交给目标账号」，目标的归档状态跟着来源走才是他要的结果；
+/// 而原本已关联的组早就有自己的归档状态，切号顺手改掉它是越权（见 `archive_claimed`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::modules::session) enum ClaimSource {
+    Existing,
+    ClaimedNow,
+}
+
+impl ClaimSource {
+    /// 报告里 `alreadyLinked[].claim` 的取值（camelCase，前端直接读）。
+    pub(in crate::modules::session) fn as_str(self) -> &'static str {
+        match self {
+            Self::Existing => "existing",
+            Self::ClaimedNow => "claimedNow",
+        }
+    }
+}
+
 /// 单个会话的一次复制结果。
 pub(in crate::modules::session) enum CopyOutcome {
     Copied {
@@ -328,5 +400,17 @@ pub(in crate::modules::session) enum CopyOutcome {
     AlreadyLinked {
         session_id: String,
         group_id: String,
+        /// 这一对是「本来已关联」还是「本次新认领」：报告里逐项下发，
+        /// 归档补齐只认后者（见 [`ClaimSource`]）。
+        claim: ClaimSource,
+    },
+    /// 主动迁移成功（issue #59）：会话行已改归目标账号，`session_id` 仍是**原 id**。
+    Migrated {
+        session_id: String,
+        group_id: String,
+        /// 待清理位置（已清理为 None）；仅表示待清理，不是可撤销备份。
+        backup: Option<String>,
+        cleanup_state: String,
+        cleanup_error: Option<String>,
     },
 }

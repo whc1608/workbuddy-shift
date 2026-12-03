@@ -624,3 +624,63 @@ fn list_snapshot_cache_key_changes_when_member_state_changes() {
     assert_eq!(active.ids(), superseded.ids());
     assert_ne!(active.fingerprint(), superseded.fingerprint());
 }
+
+/// 「有成员判不了先后」时组徽标**不可能**是 `latest`：`unknown` 与安全来源互斥。
+///
+/// issue #62 可见性的一半是「组徽标会不会说谎」。这里用**真实判据**（`decide_sync`，不是
+/// 手写 verdict）造矩阵，证明生产路径上的不变式：
+/// - 不可读正文的一对成员恒判 `unknown`（`decide_sync` 的首个分支）；
+/// - 而 `aggregate_group_state` 只从「对**每一个**活跃成员都判成 Identical / FastForward」
+///   的成员里选安全来源；
+/// - 所以「有安全来源」⇒ 每个活跃成员都已被判成 `latest` / `behind`，组摘要只会是
+///   `behind` 或 `latest`；反过来「有成员判不了」⇒ 没有安全来源 ⇒ 摘要落进
+///   `diverge` / `missing` / `unknown`，**不会**被说成「内容一致」。
+///
+/// 这条用例是给后来者看的护栏：若有人放宽来源选择（例如允许对不可读成员仍选来源），
+/// 这里会先红，提醒他同时处理「判不了」的组徽标口径。
+#[test]
+fn an_unreadable_member_blocks_any_safe_source_so_the_group_is_never_latest() {
+    let mut views = vec![
+        member_view("a", "account-a", MemberState::Active, ready_content("x")),
+        member_view("b", "account-b", MemberState::Active, ready_content("x")),
+        member_view(
+            "unreadable",
+            "account-c",
+            MemberState::Active,
+            ContentState::Unavailable("正文读取失败".to_string()),
+        ),
+    ];
+    let baseline = session_link::BaselineState::Missing;
+    let mut matrix = HashMap::new();
+    for source in 0..views.len() {
+        for target in 0..views.len() {
+            if source == target {
+                continue;
+            }
+            let decision =
+                session_link::decide_sync(&views[source].content, &views[target].content, &baseline);
+            matrix.insert((source, target), (decision.verdict, decision.reason));
+        }
+    }
+    // 前提：a 与 b 内容一致（它们本可以互为来源），但都读不出 c 的正文。
+    assert_eq!(matrix[&(0, 1)].0, SyncVerdict::Identical);
+    assert_eq!(matrix[&(0, 2)].0, SyncVerdict::Unknown);
+    assert_eq!(matrix[&(1, 2)].0, SyncVerdict::Unknown);
+
+    let active = active_indexes(&views);
+    let (safe_source, summary) = aggregate_group_state(&mut views, &active, &matrix);
+
+    assert_eq!(
+        safe_source, None,
+        "有成员判不了先后时不得声称存在安全来源"
+    );
+    assert_eq!(
+        views[2].version_status, "unknown",
+        "读不出正文的副本状态就是 unknown"
+    );
+    assert_ne!(
+        summary, "latest",
+        "判不了先后的组绝不能被说成「内容一致」（issue #62 的「它说没事」）"
+    );
+    assert_eq!(summary, "unknown", "没有分歧也没有缺失时落到「无法确认」");
+}
