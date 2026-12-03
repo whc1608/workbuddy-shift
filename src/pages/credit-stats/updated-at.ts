@@ -76,3 +76,41 @@ export function resolveUpdatedAt(sources: UpdatedAtSources): number | null {
   // 主来源全缺时才回退到投影时刻：纯本地口径下它就是唯一依据。
   return trustedTime(sources.generatedAt);
 }
+
+/**
+ * 判断「页面手里这份统计」是否已经落后于账号侧的新数据。
+ *
+ * ## 为什么需要它
+ *
+ * 积分页组件在切到别的页面时**不卸载**，`stats` 一直留在 React state 里。账号页
+ * 「刷新」成功后数据确实变了（账本、官方缓存、`creditUpdatedAtMap` 全都推进），
+ * 但积分页没有任何理由重新取数——于是切回来仍显示上一次的数字，
+ * 要等 30 分钟轮询或手动点「刷新统计」才对。2026-12-03 实证：账本已是 537.93，
+ * 页面还显示 449.82（17:24 的累计值）。
+ *
+ * ## 判据
+ *
+ * 拿「账号侧最近一次成功采集时刻」与「页面头部当前展示的更新时间」比：
+ * 前者更晚 → 页面落后，需要重取。两者相等 / 后者更晚 → 不用动。
+ *
+ * 只比账号侧、不比 `generatedAt`：`generatedAt` 是投影时刻，每次取数都会变，
+ * 拿它判断会导致自己触发自己（取数 → generatedAt 变新 → 又判定落后 → 再取数）。
+ *
+ * @param accountCreditUpdatedAt 账号 id → 最近一次成功采集时刻（`creditUpdatedAtMap`）
+ * @param shownUpdatedAt 页面当前展示的「当前数据更新于」
+ * @returns true = 账号侧有更新的数据，应当重新取数
+ */
+export function shouldReloadForAccountRefresh(
+  accountCreditUpdatedAt: Readonly<Record<string, number>> | null | undefined,
+  shownUpdatedAt: number | null | undefined,
+): boolean {
+  const shown = trustedTime(shownUpdatedAt);
+  let latest: number | null = null;
+  for (const value of Object.values(accountCreditUpdatedAt ?? {})) {
+    latest = laterOf(latest, trustedTime(value));
+  }
+  if (latest === null) return false;
+  // 页面从没有过更新时间（首次进站/纯本地口径）：交给既有的首屏加载逻辑，不在这里抢。
+  if (shown === null) return false;
+  return latest > shown;
+}
