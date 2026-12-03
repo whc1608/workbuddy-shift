@@ -96,7 +96,7 @@ import { useProgressiveRefresh } from "./progressive-refresh";
 import { buildCreditStatsCsv, creditStatsFileName } from "./export";
 import { buildCreditStatsXlsx, creditStatsXlsxFileName } from "./export-xlsx";
 import { StatMetric, TrendChart } from "./trend-chart";
-import { resolveUpdatedAt } from "./updated-at";
+import { resolveUpdatedAt, shouldReloadForAccountRefresh } from "./updated-at";
 import {
   CLIENT_VIEW_PREFERENCE,
   parseSectionList,
@@ -428,6 +428,43 @@ export default function CreditStatsPage() {
     })();
   }, [range, supports90d, dataRange, rangeLoading, loading, loadWindow]);
 
+  /**
+   * 头部「当前数据更新于」：口径见 `./updated-at`（官方采集 / 账号余额成功采集取较晚者，
+   * 两者都缺才回退投影时刻）。这里只做接线，不在 JSX 里拼优先级。
+   *
+   * 定义在下面那个「认账」effect 之前：那个 effect 要用它判断页面是否落后。
+   */
+  const updatedAt = resolveUpdatedAt({
+    officialCollectedAt: stats?.officialUsage?.collectedAt,
+    accountCreditUpdatedAt: creditUpdatedAtMap,
+    generatedAt: stats?.generatedAt,
+  });
+
+  /**
+   * 账号页刷新过之后，切回本页要认账。
+   *
+   * 本组件切页时**不卸载**，`stats` 会一直留着。账号页「刷新」成功后账本、官方缓存、
+   * `creditUpdatedAtMap` 都已经推进，但本页没有任何理由重新取数——于是切回来仍显示
+   * 上一次的数字，要等 30 分钟轮询或手动点「刷新统计」才对。
+   * 2026-12-03 实证：账本已是 537.93（19:11），页面还显示 449.82（17:24 的累计值）。
+   *
+   * 判据见 `shouldReloadForAccountRefresh`：只比「账号侧成功采集时刻」与「页面当前展示的
+   * 更新时间」，不碰 `generatedAt`（那是投影时刻，比它会自己触发自己）。
+   *
+   * 走 `load(false)` 而非重采：账号页已经把数据采回本地了，这里只需要重新投影一遍。
+   */
+  const accountFreshnessRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (loading || rangeLoading) return;
+    if (!shouldReloadForAccountRefresh(creditUpdatedAtMap, updatedAt)) return;
+    // 同一批新数据只重取一次：`creditUpdatedAtMap` 是对象，每次渲染引用都可能变，
+    // 不加这个 latch 会在重取完成前反复触发。
+    const latest = Math.max(0, ...Object.values(creditUpdatedAtMap));
+    if (accountFreshnessRef.current === latest) return;
+    accountFreshnessRef.current = latest;
+    void load(false);
+  }, [creditUpdatedAtMap, updatedAt, loading, rangeLoading, load]);
+
   const variantByAccountId = useMemo(() => {
     const map = new Map<string, WbVariant>();
     for (const account of accounts) {
@@ -616,15 +653,6 @@ export default function CreditStatsPage() {
   const monthNote = monthSliceNote(range, supports90d);
   const variantEmpty =
     viewVariant !== "all" && variantAccountIds !== null && variantAccountIds.size === 0;
-  /**
-   * 头部「当前数据更新于」：口径见 `./updated-at`（官方采集 / 账号余额成功采集取较晚者，
-   * 两者都缺才回退投影时刻）。这里只做接线，不在 JSX 里拼优先级。
-   */
-  const updatedAt = resolveUpdatedAt({
-    officialCollectedAt: official?.collectedAt,
-    accountCreditUpdatedAt: creditUpdatedAtMap,
-    generatedAt: stats?.generatedAt,
-  });
 
   const coverageHint = consumption?.absenceReason ?? null;
   const officialRangeText = official ? `${official.rangeStart} ~ ${official.rangeEnd}` : "";

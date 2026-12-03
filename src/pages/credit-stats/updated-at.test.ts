@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { normalizeUpdatedAt, resolveUpdatedAt } from "./updated-at";
+import { normalizeUpdatedAt, resolveUpdatedAt, shouldReloadForAccountRefresh } from "./updated-at";
 
 /**
  * 「当前数据更新于」的三级口径。
@@ -119,5 +119,52 @@ describe("normalizeUpdatedAt：单值归一", () => {
     expect(normalizeUpdatedAt(Number.NEGATIVE_INFINITY)).toBeNull();
     expect(normalizeUpdatedAt(null)).toBeNull();
     expect(normalizeUpdatedAt(undefined)).toBeNull();
+  });
+});
+
+/**
+ * 「切回积分页要认账」的判据。
+ *
+ * 2026-12-03 实证：账本与官方缓存都已是 537.93（19:11 采集），积分页仍显示 449.82
+ * （17:24 的累计值）——组件切页不卸载，`stats` 一直留着，没有任何理由重新取数。
+ * 这一组锁住「什么时候该重取」的边界：只有账号侧比页面更新时才动。
+ */
+describe("shouldReloadForAccountRefresh：账号页刷新后积分页是否要重取", () => {
+  const at = (h: number, m: number): number => new Date(2026, 11, 3, h, m).getTime();
+
+  it("账号侧比页面新 → 需要重取（537.93 那个场景）", () => {
+    expect(shouldReloadForAccountRefresh({ a: at(19, 11) }, at(17, 24))).toBe(true);
+  });
+
+  it("账号侧与页面一样新 → 不重取，避免死循环", () => {
+    expect(shouldReloadForAccountRefresh({ a: at(19, 11) }, at(19, 11))).toBe(false);
+  });
+
+  it("页面比账号侧新 → 不重取，不能把新数字拉回旧的", () => {
+    expect(shouldReloadForAccountRefresh({ a: at(17, 24) }, at(19, 11))).toBe(false);
+  });
+
+  it("多个账号取最晚的那个判断", () => {
+    expect(shouldReloadForAccountRefresh({ a: at(10, 0), b: at(21, 0) }, at(19, 0))).toBe(true);
+    expect(shouldReloadForAccountRefresh({ a: at(10, 0), b: at(15, 0) }, at(19, 0))).toBe(false);
+  });
+
+  it("页面还没有更新时间时不动，交给首屏加载逻辑", () => {
+    expect(shouldReloadForAccountRefresh({ a: at(19, 11) }, null)).toBe(false);
+    expect(shouldReloadForAccountRefresh({ a: at(19, 11) }, undefined)).toBe(false);
+  });
+
+  it("账号侧没有任何可信时间时不动", () => {
+    expect(shouldReloadForAccountRefresh({}, at(17, 24))).toBe(false);
+    expect(shouldReloadForAccountRefresh(null, at(17, 24))).toBe(false);
+    expect(shouldReloadForAccountRefresh(undefined, at(17, 24))).toBe(false);
+  });
+
+  it("非法时间值一律当缺失，不参与比较", () => {
+    expect(shouldReloadForAccountRefresh({ a: 0, b: Number.NaN }, at(17, 24))).toBe(false);
+    expect(
+      shouldReloadForAccountRefresh({ a: Number.POSITIVE_INFINITY, b: at(19, 11) }, at(17, 24)),
+    ).toBe(true);
+    expect(shouldReloadForAccountRefresh({ a: at(19, 11) }, 0)).toBe(false);
   });
 });
