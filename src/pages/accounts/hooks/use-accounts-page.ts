@@ -289,6 +289,12 @@ export function useAccountsPage() {
     let summary = "";
     let notify = toast.success;
     let title = "积分到期情况已刷新";
+    // 积分刷新**立刻发起、不等签到**：签到整轮可能跑几十秒（逐账号打接口 + 401 重试），
+    // 串行等它跑完再发积分请求，卡片会先整页无反应、最后才一起变（`credit-section.tsx`
+    // 的逐张回显只在 `refreshCredits` 开始之后才生效）。并行发起后，卡片先回来的先换。
+    // 提前挂空 catch：签到分支若提前抛错，不能让这条 Promise 变成 unhandled rejection。
+    const creditsRun = refreshCredits(ids);
+    creditsRun.catch(() => {});
     try {
       if (checkinAvailable) {
         try {
@@ -328,13 +334,20 @@ export function useAccountsPage() {
           if (Object.keys(next).length > 0) {
             setCheckinMap((prev) => ({ ...prev, ...next }));
           }
+          // 签到**成功**会改积分：上面那轮并行刷新可能在签到落账前就回来了，
+          // 这里只补刷真正签到成功的账号（`already` / 失败 / 跳过都不改积分）。
+          // 乱序由 `claimCreditRequest` 兜住：更晚发起的这次会让先前那轮响应直接作废。
+          const checkedIn = entries
+            .filter((e) => e.result === "success")
+            .map((e) => e.accountId);
+          if (checkedIn.length > 0) await refreshCredits(checkedIn);
         } catch (e) {
           notify = toast.error;
           title = "积分已刷新，签到出现错误";
           summary = api.asError(e);
         }
       }
-      await refreshCredits(ids);
+      await creditsRun;
       if (autoTravelEnabled) await loadTravelMap(ids);
       notify(title, { description: summary || undefined });
     } finally {
