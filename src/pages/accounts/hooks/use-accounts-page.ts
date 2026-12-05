@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import * as api from "@/lib/api";
@@ -14,7 +14,7 @@ import {
 } from "@/lib/variant";
 import { useAccountsStore } from "@/stores/accounts";
 
-import { DEFAULT_SORT, nextSortState, parseSort, serializeSort, sortAccounts, type SortKey, type SortState } from "../ordering";
+import { applyFrozenOrder, DEFAULT_SORT, isCreditReadyDependent, nextSortState, parseSort, serializeSort, shouldFreezeOrder, sortAccounts, type SortKey, type SortState } from "../ordering";
 import { useClientOpen } from "./use-client-open";
 import { useCredentialConfig } from "./use-credential-config";
 import { fetchTodayCheckinMap } from "../signals/fetch-maps";
@@ -422,7 +422,7 @@ export function useAccountsPage() {
    * 「最近更新」用的是 `creditUpdatedAtMap`（卡片右下「18:33 更新」的同一时间戳），
    * 「额度恢复时间」用的是限额台账里尚未恢复的最近 `resetAt`。
    */
-  const { ordered: orderedAccounts, priorityAccountId } = useMemo(
+  const sorted = useMemo(
     () =>
       sortAccounts(visibleAccounts, sort, {
         creditMap,
@@ -432,6 +432,32 @@ export function useAccountsPage() {
       }),
     [visibleAccounts, sort, creditMap, creditLoadingMap, creditUpdatedAtMap, rateLimitMap],
   );
+
+  /**
+   * 刷新期间冻结卡片顺序，避免点「刷新」的瞬间整页跳回后端顺序。
+   *
+   * 判据与重排都在 `./ordering` 的纯函数里（`shouldFreezeOrder` / `applyFrozenOrder`），
+   * 这里只负责记住「上一次就绪时的顺序」并在就绪时更新它。
+   */
+  const frozenOrderRef = useRef<string[] | null>(null);
+  const orderedAccounts = useMemo(() => {
+    const currentIds = visibleAccounts.map((account) => account.id);
+    if (sorted.ready) {
+      frozenOrderRef.current = sorted.ordered.map((account) => account.id);
+      return sorted.ordered;
+    }
+    // 不依赖积分就绪的维度（名称 / 最近更新 / 最后使用…）本来就稳定：清掉快照，
+    // 免得用户切回积分类维度时拿到一个陈旧顺序。
+    if (!isCreditReadyDependent(sort.key)) {
+      frozenOrderRef.current = null;
+      return sorted.ordered;
+    }
+    if (!shouldFreezeOrder(sorted.ready, sort.key, frozenOrderRef.current, currentIds)) {
+      return sorted.ordered;
+    }
+    return applyFrozenOrder(visibleAccounts, frozenOrderRef.current ?? []) ?? sorted.ordered;
+  }, [sorted, sort.key, visibleAccounts]);
+  const priorityAccountId = sorted.priorityAccountId;
 
   return {
     // 账号库与档位

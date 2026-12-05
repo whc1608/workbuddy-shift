@@ -312,9 +312,80 @@ export interface SortedAccounts extends OrderedAccounts {
   sort: SortState;
 }
 
-/** 积分类排序在有值判定上依赖积分是否全部加载完成，其余维度不依赖。 */
-function needsCreditReady(key: SortKey): boolean {
+/**
+ * 积分类排序在有值判定上依赖积分是否全部加载完成，其余维度不依赖。
+ *
+ * 导出给页面层用：刷新期间只有这些维度会退回后端顺序（需要冻结），其余维度的结果
+ * 本来就不受 `ready` 影响，冻结反而会让用户刚点的排序不生效。
+ */
+export function needsCreditReady(key: SortKey): boolean {
   return key === "creditExpiry" || key === "creditRemaining";
+}
+
+/**
+ * 排序结果是否依赖「积分全部就绪」：未就绪时会退回后端原始顺序。
+ *
+ * `default` 同样受影响（它直接返回 `orderAccountsByCredit` 的结果），
+ * 所以页面层要冻结顺序时必须把它也算上。
+ */
+export function isCreditReadyDependent(key: SortKey): boolean {
+  return key === "default" || needsCreditReady(key);
+}
+
+/**
+ * 刷新期间是否应该沿用冻结顺序（页面层调用，纯函数便于单测）。
+ *
+ * ## 背景
+ *
+ * `orderAccountsByCredit` 的 `ready` 是**全有或全无**的：只要有一个账号在加载中，
+ * 整个结果就退回后端原始顺序。点「刷新」时 `loadCredits` 会一次性把**所有**账号的
+ * `creditLoadingMap[id]` 置 true，于是 `ready` 立刻变 false，积分类维度的卡片会瞬间
+ * 跳回后端顺序，等最后一个账号回来再跳回排序后的顺序——「跳走 → 停留 → 跳回」。
+ *
+ * ## 判据
+ *
+ * 只有同时满足这三条才冻结：
+ * 1. 本轮结果未就绪（`ready === false`）；
+ * 2. 维度依赖积分就绪（否则它的结果本来就稳定，冻结会让用户刚点的排序不生效）；
+ * 3. 冻结快照与当前账号集合**完全一致**（增删账号时必须失效，否则新账号会消失或错位）。
+ *
+ * @param ready 本轮排序结果是否已就绪
+ * @param key 当前排序维度
+ * @param frozenIds 上一次就绪时的顺序（账号 id）；无快照传 null
+ * @param currentIds 当前可见账号 id
+ */
+export function shouldFreezeOrder(
+  ready: boolean,
+  key: SortKey,
+  frozenIds: readonly string[] | null,
+  currentIds: readonly string[],
+): boolean {
+  if (ready) return false;
+  if (!isCreditReadyDependent(key)) return false;
+  if (!frozenIds || frozenIds.length !== currentIds.length) return false;
+  // 集合一致才冻结：长度相同且互为子集。
+  const current = new Set(currentIds);
+  return frozenIds.every((id) => current.has(id));
+}
+
+/**
+ * 按冻结的 id 顺序重排账号；快照与当前集合不一致时返回 null（调用方回退本轮结果）。
+ *
+ * 返回 null 而不是抛错：冻结只是「避免跳动」的优化，失效时必须让本轮排序结果照常生效。
+ */
+export function applyFrozenOrder<T extends { id: string }>(
+  accounts: readonly T[],
+  frozenIds: readonly string[],
+): T[] | null {
+  if (frozenIds.length !== accounts.length) return null;
+  const byId = new Map(accounts.map((account) => [account.id, account]));
+  const ordered: T[] = [];
+  for (const id of frozenIds) {
+    const account = byId.get(id);
+    if (!account) return null;
+    ordered.push(account);
+  }
+  return ordered;
 }
 
 /**

@@ -3,13 +3,16 @@ import { describe, expect, it } from "vitest";
 import type { AccountMeta, CreditExpiry, RateLimitEntry } from "@/lib/types";
 import { formatLastUsedAgo } from "@/components/account-card/formatters";
 import {
+  applyFrozenOrder,
   creditPriorityRank,
   DEFAULT_SORT,
   earliestRemainingExpiry,
+  isCreditReadyDependent,
   nextSortState,
   orderAccountsByCredit,
   parseSort,
   serializeSort,
+  shouldFreezeOrder,
   sortAccounts,
   type SortInputs,
   type SortState,
@@ -531,5 +534,78 @@ describe("sortAccounts 添加时间", () => {
     ];
     expect(ids(sortAccounts(tied, { key: "createdAt", dir: "desc" }, inputs()).ordered)).toEqual(["a", "b"]);
     expect(nextSortState({ key: "name", dir: "asc" }, "createdAt")).toEqual({ key: "createdAt", dir: "desc" });
+  });
+});
+
+/**
+ * 刷新期间冻结卡片顺序（页面层用，这里锁纯函数判据）。
+ *
+ * 2026-12-05 实证：点「刷新全部账号积分」的瞬间整页卡片跳回后端顺序，等最后一个账号
+ * 回来才跳回排序后的顺序——「跳走 → 停留 → 跳回」。根因是 `ready` 全有或全无：
+ * `loadCredits` 一次性把所有账号的 `creditLoadingMap[id]` 置 true，`ready` 立刻变 false，
+ * 积分类维度就退回后端原始顺序。
+ */
+describe("isCreditReadyDependent：哪些维度依赖积分就绪", () => {
+  it("积分类维度与 default 都依赖（未就绪会退回后端顺序）", () => {
+    expect(isCreditReadyDependent("default")).toBe(true);
+    expect(isCreditReadyDependent("creditExpiry")).toBe(true);
+    expect(isCreditReadyDependent("creditRemaining")).toBe(true);
+  });
+
+  it("其余维度不依赖（结果本来就稳定）", () => {
+    for (const key of ["name", "lastUsed", "createdAt", "mark", "creditUpdated", "rateLimitRecovery"] as const) {
+      expect(isCreditReadyDependent(key)).toBe(false);
+    }
+  });
+});
+
+describe("shouldFreezeOrder：刷新期间是否沿用冻结顺序", () => {
+  const current = ["a", "b", "c"];
+
+  it("已就绪时永不冻结（要用本轮新排序）", () => {
+    expect(shouldFreezeOrder(true, "default", ["c", "b", "a"], current)).toBe(false);
+  });
+
+  it("未就绪 + 积分类维度 + 快照一致 → 冻结", () => {
+    expect(shouldFreezeOrder(false, "default", ["c", "b", "a"], current)).toBe(true);
+    expect(shouldFreezeOrder(false, "creditExpiry", ["c", "b", "a"], current)).toBe(true);
+    expect(shouldFreezeOrder(false, "creditRemaining", ["c", "b", "a"], current)).toBe(true);
+  });
+
+  it("不依赖积分就绪的维度不冻结（否则用户刚点的排序在刷新期间不生效）", () => {
+    for (const key of ["name", "lastUsed", "createdAt", "mark", "creditUpdated", "rateLimitRecovery"] as const) {
+      expect(shouldFreezeOrder(false, key, ["c", "b", "a"], current)).toBe(false);
+    }
+  });
+
+  it("没有快照（首屏）不冻结", () => {
+    expect(shouldFreezeOrder(false, "default", null, current)).toBe(false);
+  });
+
+  it("账号集合变了（增删）必须失效，否则新账号会消失或错位", () => {
+    // 多了一个账号
+    expect(shouldFreezeOrder(false, "default", ["c", "b", "a"], ["a", "b", "c", "d"])).toBe(false);
+    // 少了一个账号
+    expect(shouldFreezeOrder(false, "default", ["c", "b", "a"], ["a", "b"])).toBe(false);
+    // 长度相同但 id 不同（换了账号）
+    expect(shouldFreezeOrder(false, "default", ["c", "b", "a"], ["a", "b", "z"])).toBe(false);
+  });
+});
+
+describe("applyFrozenOrder：按冻结快照重排", () => {
+  const accounts = [account("a"), account("b"), account("c")];
+
+  it("按快照顺序重排，账号对象取当前的（不是旧快照）", () => {
+    const result = applyFrozenOrder(accounts, ["c", "a", "b"]);
+    expect(result).not.toBeNull();
+    expect(ids(result!)).toEqual(["c", "a", "b"]);
+    // 返回的是当前数组里的对象引用，不是另造一份。
+    expect(result![0]).toBe(accounts[2]);
+  });
+
+  it("快照缺账号或长度不符时返回 null（调用方回退本轮结果）", () => {
+    expect(applyFrozenOrder(accounts, ["c", "a"])).toBeNull();
+    expect(applyFrozenOrder(accounts, ["c", "a", "b", "d"])).toBeNull();
+    expect(applyFrozenOrder(accounts, ["c", "a", "zzz"])).toBeNull();
   });
 });
