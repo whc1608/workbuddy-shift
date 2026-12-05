@@ -77,12 +77,16 @@ jobs:
       # 这里用 `--config` **只在本次构建**关掉 updater 产物，不改仓库里的配置文件：
       # 自用包不需要自动更新签名，改配置会动到上游契约。
       #
-      # JSON 走环境变量而不是命令行：pwsh 会把 `--config '{"a":"b"}'` 里的双引号剥掉，
-      # tauri 收到 `{a:{b:false}}` 直接报「key must be a string」（实测）。
+      # JSON 必须走**文件**而不是命令行/环境变量：pwsh 与 pnpm 转发参数时都会把
+      # `--config '{"a":"b"}'` 里的双引号剥掉，tauri 收到 `{a:{b:false}}` 直接报
+      # 「key must be a string at line 1 column 2」（run 47499966460 / 47500267317 实测）。
+      - name: Write unsigned build config
+        run: |
+          Set-Content -Path tauri.fork.json -Value '{"bundle":{"createUpdaterArtifacts":false}}' -Encoding utf8NoBOM
+        shell: pwsh
+
       - name: Build NSIS installer
-        env:
-          TAURI_CONFIG: '{"bundle":{"createUpdaterArtifacts":false}}'
-        run: pnpm run tauri build --target x86_64-pc-windows-msvc --bundles nsis --config $env:TAURI_CONFIG
+        run: pnpm run tauri build --target x86_64-pc-windows-msvc --bundles nsis --config tauri.fork.json
 
       - uses: actions/upload-artifact@v4
         with:
