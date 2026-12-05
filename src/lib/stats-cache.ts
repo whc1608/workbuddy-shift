@@ -105,6 +105,17 @@ export function readCreditStatisticsCache(): CreditStatistics | null {
 }
 
 /**
+ * 当前缓存值的**写入时刻**（毫秒；无缓存返回 null）。
+ *
+ * 积分页用它判断「手里这份投影是不是早于账号侧最近一次成功采集」：投影只包含
+ * 写入时刻之前落盘的账号快照，账号侧更晚就必须重新投影一次。
+ * 判据在 `pages/credit-stats/updated-at.ts`，这里只暴露时刻，不做比较。
+ */
+export function readCreditStatisticsCacheAt(): number | null {
+  return creditEntry === null ? null : creditEntry.at;
+}
+
+/**
  * 读取积分统计。
  *
  * @param refresh `true` 要求重新采集官方用量（与页面的「刷新统计」一致）；

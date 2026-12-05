@@ -17,6 +17,7 @@ import {
   loadCreditStatistics,
   loadTokenStatistics,
   readCreditStatisticsCache,
+  readCreditStatisticsCacheAt,
   readTokenStatisticsCache,
   TOKEN_CACHE_TTL_MS,
 } from "./stats-cache";
@@ -227,6 +228,43 @@ describe("积分统计缓存", () => {
     await expect(loadCreditStatistics(false)).resolves.toBe(second);
     expect(getCreditStatistics).toHaveBeenCalledTimes(2);
     expect(readCreditStatisticsCache()).toBe(second);
+  });
+});
+
+/**
+ * 缓存**写入时刻**：积分页拿它当「手里这份投影有多新」的独立基线，
+ * 用来判断账号侧（静默轮询）是否已经推进过（见 `pages/credit-stats/updated-at.ts`）。
+ */
+describe("readCreditStatisticsCacheAt：缓存写入时刻", () => {
+  it("无缓存时返回 null", () => {
+    expect(readCreditStatisticsCacheAt()).toBeNull();
+  });
+
+  it("成功写入后返回写入时刻，且不随时间推移变化", async () => {
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(1_234_567);
+    getCreditStatistics.mockResolvedValueOnce(makeCreditStatistics(1_000));
+    await loadCreditStatistics(false);
+
+    expect(readCreditStatisticsCacheAt()).toBe(1_234_567);
+    nowSpy.mockReturnValue(9_999_999);
+    // 时刻是「写入那一刻」，不是「现在」：否则页面永远判不出自己落后。
+    expect(readCreditStatisticsCacheAt()).toBe(1_234_567);
+    nowSpy.mockRestore();
+  });
+
+  it("invalidate 后回到 null（基线不能留着旧时刻）", async () => {
+    getCreditStatistics.mockResolvedValueOnce(makeCreditStatistics(2_000));
+    await loadCreditStatistics(false);
+    expect(readCreditStatisticsCacheAt()).not.toBeNull();
+
+    invalidateCreditStatisticsCache();
+    expect(readCreditStatisticsCacheAt()).toBeNull();
+  });
+
+  it("失败不写缓存，因此也没有写入时刻", async () => {
+    getCreditStatistics.mockRejectedValueOnce(new Error("stats failed"));
+    await expect(loadCreditStatistics(false)).rejects.toThrow("stats failed");
+    expect(readCreditStatisticsCacheAt()).toBeNull();
   });
 });
 

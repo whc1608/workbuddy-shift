@@ -76,3 +76,53 @@ export function resolveUpdatedAt(sources: UpdatedAtSources): number | null {
   // 主来源全缺时才回退到投影时刻：纯本地口径下它就是唯一依据。
   return trustedTime(sources.generatedAt);
 }
+
+/**
+ * 账号侧最近一次**成功**采集时刻（`creditUpdatedAtMap` 里最晚的合法值）。
+ *
+ * 只认成功时刻：失败不推进该 map（见 `stores/accounts.ts`），非法值当缺失。
+ *
+ * @param accountCreditUpdatedAt 账号 id → 该账号余额最近一次成功采集时刻
+ * @returns 毫秒时间戳；一个可信值都没有时返回 `null`
+ */
+export function latestAccountCreditAt(
+  accountCreditUpdatedAt: Readonly<Record<string, number>> | null | undefined,
+): number | null {
+  let latest: number | null = null;
+  for (const value of Object.values(accountCreditUpdatedAt ?? {})) {
+    latest = laterOf(latest, trustedTime(value));
+  }
+  return latest;
+}
+
+/**
+ * 页面手里这份统计是否已经落后于账号侧的新数据，需要重新投影一次。
+ *
+ * ## 为什么不能用 `resolveUpdatedAt` 的结果来比
+ *
+ * `resolveUpdatedAt` 的主来源**本身就包含** `max(creditUpdatedAtMap)`，拿它的返回值
+ * 当「页面这份 stats 有多新」去和账号侧比，就是自己和自己比：`shown >= latest` 恒成立，
+ * 判据永远为 false（2026-12-04 PR #67 实证，20 万组随机样本命中 0 次）。
+ *
+ * 所以这里比的是**两个互相独立的时刻**：
+ * - `latest`：账号侧最近一次成功采集（`creditUpdatedAtMap`，由账号页/静默轮询推进）；
+ * - `statsAsOf`：页面这份投影是什么时候取得的（`load()` 写入快照时记下）。
+ *
+ * 也不用 `generatedAt`：那是每次投影都会变的时刻，拿它当基线会让「取数 → 基线变新 →
+ * 又判定落后 → 再取数」自己触发自己。
+ *
+ * @param accountCreditUpdatedAt 账号 id → 最近一次成功采集时刻
+ * @param statsAsOf 页面当前这份 stats 的取得时刻（毫秒）
+ * @returns true = 账号侧有更新的数据，应当重新投影
+ */
+export function shouldReprojectForAccountRefresh(
+  accountCreditUpdatedAt: Readonly<Record<string, number>> | null | undefined,
+  statsAsOf: number | null | undefined,
+): boolean {
+  const latest = latestAccountCreditAt(accountCreditUpdatedAt);
+  if (latest === null) return false;
+  const asOf = trustedTime(statsAsOf);
+  // 页面还没有任何投影（首屏）：交给既有的首屏加载逻辑，这里不抢。
+  if (asOf === null) return false;
+  return latest > asOf;
+}

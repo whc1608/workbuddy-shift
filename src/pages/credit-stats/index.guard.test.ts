@@ -109,6 +109,44 @@ describe("两边刷新互认", () => {
 });
 
 /**
+ * 「静默轮询后积分页要认账」的源码级约束。
+ *
+ * 2026-12-04 PR #67 的教训：纯函数判据写对了、单测全绿，但页面拿
+ * `resolveUpdatedAt(...)`（已含账号侧时间）当基线去和账号侧比，判据恒为 false，
+ * effect 一次都没触发。这一组锁**接线形状**：基线必须是独立快照，且重投影前要失效缓存。
+ */
+describe("静默轮询后积分页认账（接线形状）", () => {
+  it("基线是独立快照 statsAsOfRef，不是 resolveUpdatedAt 的返回值", () => {
+    expect(SOURCE).toContain("const statsAsOfRef = useRef<number>(");
+    expect(SOURCE).toContain("shouldReprojectForAccountRefresh(creditUpdatedAtMap, statsAsOfRef.current)");
+    // 自比较的写法必须不存在：不能拿 updatedAt / resolveUpdatedAt 的结果当基线。
+    expect(SOURCE).not.toContain("shouldReprojectForAccountRefresh(creditUpdatedAtMap, updatedAt)");
+  });
+
+  it("命中判据后先失效统计缓存再重投影（否则 load(false) 又读回旧值）", () => {
+    const start = SOURCE.indexOf("shouldReprojectForAccountRefresh(creditUpdatedAtMap, statsAsOfRef.current)");
+    expect(start).toBeGreaterThan(-1);
+    const block = SOURCE.slice(start, start + 600);
+    expect(block).toContain("invalidateCreditStatisticsCache();");
+    expect(block).toContain("void load(false);");
+    // latch 先推进，避免重投影在途时反复触发。
+    expect(block).toContain("accountFreshnessRef.current = latest;");
+  });
+
+  it("每个 setStats 写入点都同步推进 statsAsOfRef（否则基线永久停在 0）", () => {
+    const writes = SOURCE.match(/setStats\(/g) ?? [];
+    const advances = SOURCE.match(/statsAsOfRef\.current = /g) ?? [];
+    // 4 个写入点：progressive commit / load 命中缓存 / load 取数 / loadWindow。
+    expect(writes.length).toBe(4);
+    expect(advances.length).toBe(writes.length);
+  });
+
+  it("命中缓存时基线取缓存写入时刻，而不是现在（否则永远判不出落后）", () => {
+    expect(SOURCE).toContain("readCreditStatisticsCacheAt() ?? Date.now()");
+  });
+});
+
+/**
  * 「记住上次看的角度」的源码级回归锁。
  *
  * 2026-12-02 实证：这几项只存在于自用分支、从没进过上游，用户换成上游包后账号筛选、

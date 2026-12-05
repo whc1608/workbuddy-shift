@@ -36,6 +36,7 @@ import {
   invalidateCreditStatisticsCache,
   loadCreditStatistics,
   readCreditStatisticsCache,
+  readCreditStatisticsCacheAt,
 } from "@/lib/stats-cache";
 import {
   creditDataRange,
@@ -96,7 +97,11 @@ import { useProgressiveRefresh } from "./progressive-refresh";
 import { buildCreditStatsCsv, creditStatsFileName } from "./export";
 import { buildCreditStatsXlsx, creditStatsXlsxFileName } from "./export-xlsx";
 import { StatMetric, TrendChart } from "./trend-chart";
-import { resolveUpdatedAt } from "./updated-at";
+import {
+  latestAccountCreditAt,
+  resolveUpdatedAt,
+  shouldReprojectForAccountRefresh,
+} from "./updated-at";
 import {
   CLIENT_VIEW_PREFERENCE,
   parseSectionList,
@@ -220,6 +225,15 @@ export default function CreditStatsPage() {
   const [rangeLoading, setRangeLoading] = useState(false);
   const initialRangeRef = useRef<CreditRange | null>(dataRange === "30d" ? null : dataRange);
   const syncedWindowKeyRef = useRef<string | null>(null);
+  /**
+   * 页面手里这份 `stats` 的**取得时刻**（毫秒）；还没有任何投影时为 0。
+   *
+   * 这是「页面有多新」的独立基线，**不能**用 `resolveUpdatedAt` 的结果代替：
+   * 那个值的主来源本身就包含 `max(creditUpdatedAtMap)`，拿它和账号侧比等于自己和自己比
+   * （2026-12-04 PR #67 实证：判据恒为 false，20 万组随机样本命中 0 次）。
+   * 也不记 `generatedAt`：它每次投影都变，会让重投影自己触发自己。
+   */
+  const statsAsOfRef = useRef<number>(dataRange === "30d" ? readCreditStatisticsCacheAt() ?? 0 : 0);
   /** 单次窗口取数的序号：后发的请求作废先发的，避免慢响应把新窗口的数据改回去。 */
   const loadSeqRef = useRef(0);
   const unmountedRef = useRef(false);
@@ -242,6 +256,7 @@ export default function CreditStatsPage() {
       // 这里让缓存失效，避免「刚刷新完、切页回来又看到旧数字」。
       invalidateCreditStatisticsCache();
       setStats(next);
+      statsAsOfRef.current = Date.now();
       setError(null);
       setLoadFailure(null);
     },
@@ -259,6 +274,8 @@ export default function CreditStatsPage() {
       const cached = readCreditStatisticsCache();
       if (!refresh && cached) {
         setStats(cached);
+        // 命中缓存：这份投影的「新旧」以缓存写入时刻为准，不是现在。
+        statsAsOfRef.current = readCreditStatisticsCacheAt() ?? Date.now();
         setLoading(false);
         setError(null);
         setLoadFailure(null);
@@ -282,6 +299,7 @@ export default function CreditStatsPage() {
         }
         // 共享模块负责 single-flight 与成功缓存：与启动预热共用同一份数据来源。
         setStats(await loadCreditStatistics(refresh));
+        statsAsOfRef.current = Date.now();
       } catch (cause) {
         if (!background) {
           setError(api.asError(cause));
@@ -322,6 +340,7 @@ export default function CreditStatsPage() {
         // 期间又切了范围（seq 变化）或已卸载：本次结果作废，别覆盖新窗口的数字。
         if (loadSeqRef.current !== seq || unmountedRef.current) return;
         setStats(nextStats);
+        statsAsOfRef.current = Date.now();
         setError(null);
         setLoadFailure(null);
       } finally {
@@ -427,6 +446,42 @@ export default function CreditStatsPage() {
       }
     })();
   }, [range, supports90d, dataRange, rangeLoading, loading, loadWindow]);
+
+  /**
+   * 账号侧积分被重新采集过之后，本页要重新投影一次。
+   *
+   * ## 为什么需要
+   *
+   * 账号页「刷新全部账号积分」与**静默轮询**（`useCreditAutoRefresh` 挂在 `App.tsx`，
+   * 全局 30 分钟一次 + 恢复可见时按需）都会让后端 `credits` 写入新的账号快照
+   * （`credit_usage::record_snapshot`），而积分页的数字正是从这些快照投影出来的。
+   * 但 `stores/accounts.ts` 只在 `force && !silent` 时失效统计缓存——静默轮询**不**失效，
+   * 于是本页 `load(false)` 会直接命中 `readCreditStatisticsCache()` 的旧值，
+   * 页面停在几十分钟前的数字，直到下一次轮询或手动点「刷新统计」。
+   *
+   * ## 判据
+   *
+   * 见 `shouldReprojectForAccountRefresh`：比的是两个**互相独立**的时刻——
+   * 账号侧最近一次成功采集（`creditUpdatedAtMap`）与页面这份 stats 的取得时刻
+   * （`statsAsOfRef`）。刻意不用 `resolveUpdatedAt` 的结果：它的主来源本身就包含
+   * `max(creditUpdatedAtMap)`，拿它当基线是自比较、恒为 false（PR #67 的教训）。
+   *
+   * 走 `load(false)` 而非重采：账号侧已经把数据采回本地，这里只需重新投影一遍。
+   */
+  const accountFreshnessRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (loading || rangeLoading) return;
+    if (!shouldReprojectForAccountRefresh(creditUpdatedAtMap, statsAsOfRef.current)) return;
+    const latest = latestAccountCreditAt(creditUpdatedAtMap);
+    if (latest === null) return;
+    // 同一批新数据只重投影一次：`creditUpdatedAtMap` 是对象，每次渲染引用都可能变，
+    // 不先推进 latch 会在重投影完成前反复触发。
+    if (accountFreshnessRef.current !== null && accountFreshnessRef.current >= latest) return;
+    accountFreshnessRef.current = latest;
+    // 静默轮询不会失效统计缓存，这里必须自己失效，否则 `load(false)` 又读回旧值。
+    invalidateCreditStatisticsCache();
+    void load(false);
+  }, [creditUpdatedAtMap, loading, rangeLoading, load]);
 
   const variantByAccountId = useMemo(() => {
     const map = new Map<string, WbVariant>();
