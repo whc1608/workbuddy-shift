@@ -70,8 +70,14 @@ jobs:
         run: Remove-Item -Recurse -Force target/x86_64-pc-windows-msvc/release/bundle -ErrorAction SilentlyContinue
         shell: pwsh
 
+      # fork 不持有 `TAURI_SIGNING_PRIVATE_KEY`（无签名自用包），而 `tauri.conf.json` 的
+      # `bundle.createUpdaterArtifacts: true`（上游契约，随 0.8.2 合入）会让 tauri 在
+      # 产出安装包后强制要求签名密钥，构建最后一步报
+      # 「A public key has been found, but no private key」并以非 0 退出。
+      # 这里用 `--config` **只在本次构建**关掉 updater 产物，不改仓库里的配置文件：
+      # 自用包不需要自动更新签名，改配置会动到上游契约。
       - name: Build NSIS installer
-        run: pnpm run tauri build --target x86_64-pc-windows-msvc --bundles nsis
+        run: pnpm run tauri build --target x86_64-pc-windows-msvc --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'
 
       - uses: actions/upload-artifact@v4
         with:
