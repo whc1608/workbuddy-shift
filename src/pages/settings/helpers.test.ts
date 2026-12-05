@@ -53,6 +53,13 @@ describe("settings helpers", () => {
 
   it("numberInputHint 按是否有上限给出不同提示", () => {
     expect(numberInputHint(CHECKIN_NUMBER_FIELDS.keepalive_days)).toContain("0–90");
+    expect(CHECKIN_NUMBER_FIELDS.keepalive_max_idle_hours).toEqual({
+      label: "最大闲置续期间隔",
+      min: 1,
+      max: 720,
+    });
+    expect(resolveNumberInput("0", CHECKIN_NUMBER_FIELDS.keepalive_max_idle_hours)).toBe(1);
+    expect(resolveNumberInput("721", CHECKIN_NUMBER_FIELDS.keepalive_max_idle_hours)).toBe(720);
     expect(numberInputHint(ROTATE_NUMBER_FIELDS.min_remaining_credits)).toContain("不小于 0");
   });
 

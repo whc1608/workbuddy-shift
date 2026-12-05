@@ -42,6 +42,7 @@ function checkinConfig(): CheckinConfig {
     checkin_start: "",
     checkin_end: "",
     keepalive_days: 7,
+    keepalive_max_idle_hours: 12,
     lazy_refresh_hours: 12,
   };
 }

@@ -112,6 +112,16 @@ fn record_at(
     let _guard = ERROR_LOG_WRITE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // 两个宿主可能同时在环形上限处写汇总，读改写须共用锁才能保留两条结论。
+    let lock_dir = path.with_file_name("locks");
+    std::fs::create_dir_all(&lock_dir)?;
+    let file_lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_dir.join("error-log.lock"))?;
+    file_lock.lock()?;
     append_line_locked(path, &line)
 }
 

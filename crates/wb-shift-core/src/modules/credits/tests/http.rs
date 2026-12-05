@@ -476,3 +476,19 @@
         assert_eq!(result["ok"], false);
         assert_eq!(result["error"], "积分包已过期，请重新购买");
     }
+
+    #[test]
+    fn refresh_audit_identifies_credit_request_hops() {
+        let base = "https://example.com";
+        for (path, expected) in [
+            (RESOURCE_SUMMARY_PATH, "summary"),
+            (RESOURCE_PAID_PACKAGES_PATH, "paid_packages"),
+            (RESOURCE_FREE_PACKAGES_PATH, "free_packages"),
+            (USER_RESOURCE_SUFFIX, "legacy_resource"),
+        ] {
+            assert_eq!(
+                crate::modules::credits::http::credits_hop(&format!("{base}{path}")),
+                expected
+            );
+        }
+    }

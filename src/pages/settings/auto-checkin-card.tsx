@@ -17,6 +17,7 @@ import type {
 import { cn } from "@/lib/utils";
 import { accountVariant, variantSupportsCheckin, variantSupportsTravel } from "@/lib/variant";
 import { DemoAction } from "@/components/demo-action";
+import { KeepaliveNotices } from "@/components/keepalive-notices";
 import { useAccountsStore } from "@/stores/accounts";
 import { AutoTravelRow } from "./auto-travel-row";
 import { CHECKIN_NUMBER_FIELDS, CheckinNumberKey, checkinWindowIssue, formatTime, logLabel } from "./helpers";
@@ -206,6 +207,7 @@ export function AutoCheckinCard() {
       title="自动签到"
     >
       <CardContent className="space-y-0 p-0">
+        <KeepaliveNotices config={cfg} className="px-4 py-3 text-xs" />
         <Accordion type="multiple" value={openSections} onValueChange={setOpenSections}>
           {cfg ? (
             <>
@@ -285,11 +287,23 @@ export function AutoCheckinCard() {
                     className={PANEL_ROW}
                     id="ac-keep"
                     spec={CHECKIN_NUMBER_FIELDS.keepalive_days}
-                    description="天；0 表示关闭后台保活（闲置账号更容易被要求重新登录）"
+                    description="到期前天数；0 表示关闭后台保活"
                     value={autosave.numDraft.keepalive_days ?? String(cfg.keepalive_days)}
                     onChange={(text) => autosave.onNumberChange("keepalive_days", text)}
                     onCommit={(raw) => autosave.onNumberCommit("keepalive_days", raw)}
                   />
+                  <NumberSettingRow
+                    className={PANEL_ROW}
+                    id="ac-keep-idle"
+                    spec={CHECKIN_NUMBER_FIELDS.keepalive_max_idle_hours}
+                    description="小时；到期临近或超过此闲置时长时续期"
+                    value={autosave.numDraft.keepalive_max_idle_hours ?? String(cfg.keepalive_max_idle_hours)}
+                    onChange={(text) => autosave.onNumberChange("keepalive_max_idle_hours", text)}
+                    onCommit={(raw) => autosave.onNumberCommit("keepalive_max_idle_hours", raw)}
+                  />
+                  <p className="px-3 pb-2 text-xs leading-4 text-muted-foreground">
+                    桌面端和 WebUI 服务启动时检查续期，之后每小时检查一次。同一账号库的保活轮次共用文件锁。
+                  </p>
                   <NumberSettingRow
                     className={cn(PANEL_ROW, "border-b-0")}
                     id="ac-lazy"

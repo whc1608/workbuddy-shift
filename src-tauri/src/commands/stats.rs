@@ -75,6 +75,17 @@ pub async fn refresh_account_token(account_id: String) -> Result<Value, String> 
     Ok(refresh::refresh_result_meta(&fresh))
 }
 
+/// POST /api/keepalive/run —— 手动串行续期所有可处理账号。
+#[tauri::command]
+pub async fn run_keepalive_now(app: tauri::AppHandle) -> Value {
+    crate::notify_codebuddy_cli_updated(&app);
+    let summary = refresh::run_keepalive_now().await;
+    #[cfg(desktop)]
+    crate::tray::notify_keepalive_overdue(&app, &summary);
+    crate::notify_codebuddy_cli_updated(&app);
+    summary
+}
+
 // ---------------------------------------------------------------------------
 // 阶段 4：自动更新
 // ---------------------------------------------------------------------------

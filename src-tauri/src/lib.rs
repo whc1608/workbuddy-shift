@@ -6,6 +6,8 @@ mod instance_lock;
 #[cfg(desktop)]
 mod tray;
 mod update_service;
+#[cfg(target_os = "windows")]
+mod windows_autostart;
 
 use std::time::Duration;
 use tauri::Emitter;
@@ -58,7 +60,7 @@ pub(crate) fn notify_codebuddy_cli_updated(app: &tauri::AppHandle) {
 }
 
 /// 后台循环：自动签到启动即核验，之后按 core 计算的下一轮延迟睡眠（未设置
-/// 签到时间段时固定 30 分钟）；自动轮换每 30 秒检查；每天一次保活；
+/// 签到时间段时固定 30 分钟）；自动轮换每 30 秒检查；保活启动即跑并每小时执行；
 /// 限额 hook 信号每秒轮询一次（入账即通知前端）；限额 hook 启动时后台默认接入。
 fn spawn_background_loops(app: tauri::AppHandle) {
     let rotate_app = app.clone();
@@ -98,7 +100,6 @@ fn spawn_background_loops(app: tauri::AppHandle) {
     });
 
     tauri::async_runtime::spawn(async move {
-        let mut last_keepalive_day = String::new();
         let mut last_rotate_at: i64 = 0;
         loop {
             // 自动轮换（CodeBuddy CLI）：按配置间隔执行
@@ -116,18 +117,25 @@ fn spawn_background_loops(app: tauri::AppHandle) {
                     deliver_rotate_notify(&rotate_app, &result);
                 }
             }
-            let today = modules::checkin::date_str(None);
-            if today != last_keepalive_day {
-                last_keepalive_day = today;
-                // 保活会批量改写 `access_token` 并同步回 settings.json，期间前端若拉到
-                // 状态会读到「账号库已换新、settings 未跟上」的中间态。刷新前后各广播
-                // 一次：先让前端把已显示的旧判断标记为「同步中」，刷新完再让它重读，
-                // 避免误判的告警滞留在页面上。
-                notify_codebuddy_cli_updated(&rotate_app);
-                let _ = modules::refresh::run_keepalive_cycle().await;
-                notify_codebuddy_cli_updated(&rotate_app);
-            }
             tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+
+    let keepalive_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(modules::refresh::KEEPALIVE_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        loop {
+            // 保活会批量改写账号凭据并同步回 settings.json，刷新前后广播维持既有语义。
+            notify_codebuddy_cli_updated(&keepalive_app);
+            let result = modules::refresh::run_keepalive_cycle().await;
+            #[cfg(desktop)]
+            tray::notify_keepalive_overdue(&keepalive_app, &result);
+            #[cfg(not(desktop))]
+            let _ = result;
+            notify_codebuddy_cli_updated(&keepalive_app);
+            interval.tick().await;
         }
     });
 
@@ -216,10 +224,13 @@ pub fn run() {
 
     #[cfg(desktop)]
     {
-        builder = builder.plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            Some(vec![tray::SILENT_STARTUP_ARG]),
-        ));
+        let autostart = tauri_plugin_autostart::Builder::new()
+            .app_name(commands::STARTUP_APP_NAME)
+            .arg(tray::SILENT_STARTUP_ARG);
+        #[cfg(target_os = "macos")]
+        let autostart =
+            autostart.macos_launcher(tauri_plugin_autostart::MacosLauncher::LaunchAgent);
+        builder = builder.plugin(autostart.build());
         builder = builder.on_window_event(tray::on_window_event);
     }
 
@@ -349,6 +360,7 @@ pub fn run() {
             commands::get_auto_travel_config,
             commands::save_auto_travel_config,
             commands::refresh_account_token,
+            commands::run_keepalive_now,
             commands::storage_scan,
             commands::storage_sessions,
             commands::storage_clean,

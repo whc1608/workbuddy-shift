@@ -3,9 +3,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import { creditBarTones } from "@/lib/credit-bar-palette";
-import type { CreditResource } from "@/lib/types";
+import type { AccountMeta, CreditExpiry, CreditResource } from "@/lib/types";
 
-import { CreditResourceRow } from "./credit-section";
+import { AccountCreditSection, CreditResourceRow } from "./credit-section";
 
 /**
  * 账号卡片「到期」文字与积分条同档（R10-06 / issue #50）。
@@ -22,6 +22,33 @@ import { CreditResourceRow } from "./credit-section";
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const TONES = creditBarTones("theme");
+
+it("账号需重登时，卡片正文优先显示真实续期拒绝原因", () => {
+  const account: AccountMeta = {
+    id: "fixture-account",
+    uid: null,
+    email: null,
+    nickname: null,
+    enterpriseName: null,
+    expiresAt: null,
+    refreshExpiresAt: null,
+    refreshedAt: null,
+    createdAt: null,
+    needsRelogin: true,
+    needsReloginReason: "续期被拒（code=12153）：refresh token revoked",
+  };
+  const html = renderToStaticMarkup(createElement(AccountCreditSection, {
+    account,
+    compact: false,
+    credit: { ok: false, error: "登录已失效，需要重新登录" },
+    creditLoading: true,
+    name: "测试账号",
+  }));
+
+  expect(html).toContain(`需重新登录：${account.needsReloginReason}`);
+  expect(html).not.toContain("登录已失效，需要重新登录");
+  expect(html).not.toContain("积分查询中");
+});
 
 function resource(expireAt: number | null, expiringSoon = false, expired = false): CreditResource {
   return {
@@ -100,5 +127,72 @@ describe("账号卡片积分行：到期文字与条形同档（#50）", () => {
     expect(html).toContain("invisible");
     expect(html).not.toContain("text-danger");
     expect(html).not.toContain("text-warning");
+  });
+});
+
+/**
+ * 刷新中「保留旧数值、先回来的先替换」。
+ *
+ * 2026-12-03：十几个账号并发采集，慢的要几十秒。以前 `creditLoading` 优先，
+ * 一刷新就把整块换成「积分查询中…」，先回来的账号也跟着被遮住，整页像卡死。
+ * 现在只有**首次加载（无任何数据）**才出骨架，手里有旧值就继续显示，
+ * 只在时间戳旁打一个转圈。这一组锁住这个分支，防止改回 `creditLoading` 优先。
+ */
+describe("AccountCreditSection：刷新中保留已显示的数字", () => {
+  const NAME = "测试账号";
+  // 只用到 `isEnterprise` 与 `id`；账号对象来自后端，字段极多且与本用例无关，
+  // 这里按最小可渲染形状构造（`name` 是组件 prop，不在 `AccountMeta` 上）。
+  const ACCOUNT = { id: "acc-1", isEnterprise: false } as AccountMeta;
+
+  function credit(): CreditExpiry {
+    return {
+      ok: true,
+      accountId: "acc-1",
+      totalCapacity: 1000,
+      totalRemaining: 640,
+      resources: [resource(Date.now() + 7 * DAY_MS)],
+    };
+  }
+
+  function render(props: {
+    credit?: CreditExpiry;
+    creditLoading?: boolean;
+    creditUpdatedAt?: number;
+  }): string {
+    return renderToStaticMarkup(
+      createElement(AccountCreditSection, {
+        account: ACCOUNT,
+        compact: false,
+        name: NAME,
+        ...props,
+      }),
+    );
+  }
+
+  it("刷新中但已有旧数据 → 数字继续显示，不出现骨架文案", () => {
+    const html = render({ credit: credit(), creditLoading: true, creditUpdatedAt: Date.now() });
+    expect(html).not.toContain("积分查询中");
+    expect(html).toContain("640");
+  });
+
+  it("刷新中且有旧数据 → 时间戳旁出现刷新指示", () => {
+    const html = render({ credit: credit(), creditLoading: true, creditUpdatedAt: Date.now() });
+    expect(html).toContain('aria-label="正在刷新积分"');
+  });
+
+  it("不在刷新时不出现刷新指示", () => {
+    const html = render({ credit: credit(), creditLoading: false, creditUpdatedAt: Date.now() });
+    expect(html).not.toContain('aria-label="正在刷新积分"');
+  });
+
+  it("首次加载（完全没有数据）仍然显示骨架文案", () => {
+    const html = render({ credit: undefined, creditLoading: true });
+    expect(html).toContain("积分查询中");
+  });
+
+  it("既没数据也不在刷新 → 等待文案，不是骨架", () => {
+    const html = render({ credit: undefined, creditLoading: false });
+    expect(html).toContain("等待积分数据");
+    expect(html).not.toContain("积分查询中");
   });
 });

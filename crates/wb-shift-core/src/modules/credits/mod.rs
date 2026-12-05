@@ -13,16 +13,21 @@ use crate::modules::account::{
 };
 use crate::modules::at_rest;
 use crate::modules::config::{
-    http_request, is_route_missing, load_checkin_config, now_ms, CHECKIN_API_PREFIX,
-    WORKBUDDY_API_ENDPOINT,
+    is_route_missing, load_checkin_config, now_ms, CHECKIN_API_PREFIX, WORKBUDDY_API_ENDPOINT,
 };
 use crate::modules::credit_usage;
-use crate::modules::refresh::{ensure_fresh_token, refresh_account_token};
+use crate::modules::refresh::ensure_fresh_token_with_trigger;
+use crate::modules::refresh_audit::RefreshTrigger;
 use crate::modules::variant::WbVariant;
 
 /// 查询单账号的积分资源及到期时间（只读用途，受只读解密开关控制）。
 pub async fn get_credit_expiry(account: &Value) -> Value {
-    get_credit_expiry_for(account, at_rest::AccessMode::ReadOnly).await
+    get_credit_expiry_for_trigger(
+        account,
+        at_rest::AccessMode::ReadOnly,
+        RefreshTrigger::Credits,
+    )
+    .await
 }
 
 /// 查询单账号的积分资源及到期时间，显式指定解密用途（写侧调用点用）。
@@ -30,6 +35,14 @@ pub async fn get_credit_expiry(account: &Value) -> Value {
 /// **顺序不能反**：先 `usable_account`（信封 + 开关打开 → 解出临时副本），再判信封。
 /// 反过来写会让 R6-06 静默失效 —— 功能「看起来上线了」，解密分支却永远走不到。
 pub async fn get_credit_expiry_for(account: &Value, mode: at_rest::AccessMode) -> Value {
+    get_credit_expiry_for_trigger(account, mode, RefreshTrigger::Credits).await
+}
+
+pub(crate) async fn get_credit_expiry_for_trigger(
+    account: &Value,
+    mode: at_rest::AccessMode,
+    trigger: RefreshTrigger,
+) -> Value {
     // R6-06：**先解密、后判信封**。顺序由 `resolve_or_envelope_error` 一处保证，
     // 调用点不许自己先判信封（写反会让解密分支永远走不到）。
     // 临时副本必须活到函数结束：绑定声明在解析之后，让借用成立。
@@ -62,11 +75,11 @@ pub async fn get_credit_expiry_for(account: &Value, mode: at_rest::AccessMode) -
         let (enterprise_id, enterprise_account) = match enterprise_id_of(account) {
             Some(enterprise_id) => (Some(enterprise_id), account.clone()),
             // 兜底判定命中但缺 ID（历史备份）：补拉一次，并把更新后的账号传给配额请求。
-            None => resolve_enterprise_id(account.clone()).await,
+            None => resolve_enterprise_id(account.clone(), trigger).await,
         };
         return match enterprise_id {
             Some(enterprise_id) => {
-                fetch_enterprise_credit(enterprise_account, &enterprise_id, now).await
+                fetch_enterprise_credit(enterprise_account, &enterprise_id, now, trigger).await
             }
             // 补不到 ID 时给出可读错误，不得回落个人版接口把企业账号显示成「暂无可用积分」。
             None => credit_error_result(
@@ -77,10 +90,10 @@ pub async fn get_credit_expiry_for(account: &Value, mode: at_rest::AccessMode) -
     }
 
     if !uses_three_endpoint_query(variant_of(account)) {
-        return fetch_legacy_credit(account, now).await;
+        return fetch_legacy_credit(account, now, trigger).await;
     }
 
-    let responses = fetch_new_resource_responses(account).await;
+    let responses = fetch_new_resource_responses(account, trigger).await;
     if let Some(resources) =
         normalized_new_resources(&responses.summary, &responses.paid, &responses.free, now)
     {
@@ -90,15 +103,26 @@ pub async fn get_credit_expiry_for(account: &Value, mode: at_rest::AccessMode) -
     // 旧接口回退必须复用三路请求已刷新过的账号，避免再次拿原始 refresh token
     // 发起第二次刷新并把刚落盘的新 token 覆盖成失效状态。
     let mut fallback_account = responses.account;
+    if crate::modules::refresh::refresh_result_is_revoked(&fallback_account) {
+        let response = [&responses.summary, &responses.paid, &responses.free]
+            .into_iter()
+            .find(|response| is_unauthorized(response))
+            .unwrap_or(&responses.summary);
+        return legacy_credit_result(account, response, now);
+    }
     let mut response = fetch_legacy_user_resource(&fallback_account).await;
-    if is_unauthorized(&response)
-        && !responses.refresh_attempted
-        && crate::modules::refresh::should_retry_refresh_on_unauthorized(&fallback_account)
-    {
+    if is_unauthorized(&response) && !responses.refresh_attempted {
         // 新接口没有触发过 401 刷新时，仍保留旧接口原有的一次重试能力；
         // 若新接口已刷新过，则禁止这里再次刷新，保证一次查询最多一次 401 refresh。
-        fallback_account = refresh_account_token(fallback_account).await;
-        response = fetch_legacy_user_resource(&fallback_account).await;
+        if let Some(refreshed) =
+            crate::modules::refresh::refresh_after_unauthorized(fallback_account.clone(), trigger)
+                .await
+        {
+            fallback_account = refreshed;
+            if !crate::modules::refresh::refresh_result_is_revoked(&fallback_account) {
+                response = fetch_legacy_user_resource(&fallback_account).await;
+            }
+        }
     }
     legacy_credit_result(account, &response, now)
 }
@@ -126,4 +150,10 @@ mod tests {
     include!("tests/http.rs");
     include!("tests/failure.rs");
     include!("tests/missing_credentials.rs");
+    include!("tests/unauthorized_refresh.rs");
+    // QA 独立验收（断路器 A/B/C + 三条防误伤边界）；依赖 `failure.rs` 里的
+    // `CreditsSandboxHome` / `CreditsApiBaseGuard`，因此必须排在它之后。
+    include!("tests/qa_brake_support.rs");
+    include!("tests/qa_brake_acceptance.rs");
+    include!("tests/qa_brake_boundaries.rs");
 }

@@ -21,6 +21,8 @@ pub(crate) const REBUILD_FAILED_BODY: &str = "主界面重建失败，请退出�
 
 /// 主窗口重建的尝试次数：第一次失败后立即重试一次（WebView2 首次创建偶发失败）。
 const REBUILD_ATTEMPTS: usize = 2;
+static KEEPALIVE_OVERDUE_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 // ---------------------------------------------------------------------------
 // 轻量模式
@@ -383,6 +385,26 @@ pub(crate) fn notify_user<R: Runtime>(app: &AppHandle<R>, title: &str, body: &st
     let _ = app.notification().builder().title(title).body(body).show();
 }
 
+pub(crate) fn notify_keepalive_overdue<R: Runtime>(app: &AppHandle<R>, summary: &Value) {
+    let Some(accounts) = summary.get("overdueAccounts").and_then(Value::as_array) else {
+        return;
+    };
+    let previous = KEEPALIVE_OVERDUE_COUNT.swap(accounts.len(), Ordering::AcqRel);
+    if previous != accounts.len()
+        && crate::update_service::snapshot().phase != UpdatePhase::Downloading
+        && !CHECKIN_BUSY.load(Ordering::Acquire)
+    {
+        reset_tray_tooltip(app);
+    }
+    for body in crate::modules::notifications::record_keepalive_overdue(accounts) {
+        notify_user(
+            app,
+            crate::modules::notifications::KEEPALIVE_NOTIFICATION_TITLE,
+            &body,
+        );
+    }
+}
+
 /// 是否应弹签到完成通知。
 ///
 /// `inactive`（该档位未开放签到活动，如国际版）不是失败：它既不算成功也不重试，
@@ -404,7 +426,7 @@ pub(crate) fn restore_tooltip_after<R: Runtime>(app: AppHandle<R>, generation: u
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(CHECKIN_TOOLTIP_RESTORE_SECS)).await;
         if TOOLTIP_GENERATION.load(Ordering::Acquire) == generation {
-            set_tray_tooltip(&app, DEFAULT_TOOLTIP);
+            set_tray_tooltip(&app, &passive_tooltip());
         }
     });
 }
@@ -431,7 +453,16 @@ pub(crate) fn set_update_tooltip<R: Runtime>(app: &AppHandle<R>, text: &str) {
 /// 更新流程结束（完成 / 失败）后复位 tooltip。
 pub(crate) fn reset_tray_tooltip<R: Runtime>(app: &AppHandle<R>) {
     bump_tooltip_generation();
-    set_tray_tooltip(app, DEFAULT_TOOLTIP);
+    set_tray_tooltip(app, &passive_tooltip());
+}
+
+fn passive_tooltip() -> String {
+    keepalive_tooltip_label(KEEPALIVE_OVERDUE_COUNT.load(std::sync::atomic::Ordering::Acquire))
+        .unwrap_or_else(|| DEFAULT_TOOLTIP.to_string())
+}
+
+pub(crate) fn keepalive_tooltip_label(overdue_count: usize) -> Option<String> {
+    (overdue_count > 0).then(|| format!("账号续期逾期 {overdue_count} 个"))
 }
 
 pub(crate) fn format_checkin_tooltip(value: &Value) -> String {

@@ -53,6 +53,11 @@ pub(crate) fn relaunch_app_inner<R: tauri::Runtime>(
 // 开机自启（仅桌面端；webui 不提供同名接口）
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "windows")]
+pub(crate) use crate::windows_autostart::STARTUP_NAME as STARTUP_APP_NAME;
+#[cfg(all(desktop, not(target_os = "windows")))]
+pub(crate) const STARTUP_APP_NAME: &str = "WorkBuddy Shift";
+
 /// GET /api/launch-at-login —— 查询系统当前的开机自启注册状态。
 ///
 /// 以 tauri-plugin-autostart 的 OS 状态为唯一事实来源，不另存本地布尔值。
@@ -100,6 +105,10 @@ pub fn set_launch_at_login_enabled(_app: tauri::AppHandle, enabled: bool) -> Res
         use tauri_plugin_autostart::ManagerExt;
         let autostart = _app.autolaunch();
         let action = if enabled { "开启" } else { "关闭" };
+        #[cfg(target_os = "windows")]
+        let result =
+            crate::windows_autostart::set_enabled(enabled, crate::tray::SILENT_STARTUP_ARG);
+        #[cfg(not(target_os = "windows"))]
         let result = if enabled {
             autostart.enable()
         } else {

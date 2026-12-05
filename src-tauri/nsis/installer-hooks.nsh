@@ -24,6 +24,10 @@
 ; 只摘本工具和旧 .agent-studio 品牌的条目，积分签到的 hook.sh 与第三方 hook 不动；
 ; 同时写 opt-out（integrations.json），防止残留的 daemon 再次自动装回。
 !macro NSIS_HOOK_PREUNINSTALL
+  ; Tauri 主模板清理 Run，同样只在真正卸载时清理任务管理器的审批值。
+  ${If} $UpdateMode <> 1
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "${PRODUCTNAME}"
+  ${EndIf}
   DetailPrint "清理 WorkBuddy Shift 注册的 hooks"
   nsExec::Exec 'taskkill /F /IM companion-runtime.exe'
   Pop $0

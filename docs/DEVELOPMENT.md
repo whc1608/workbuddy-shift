@@ -190,6 +190,10 @@ cargo test -p wb-shift-core --lib -- r10_sample_meta_rewrite_diff_rate -- --igno
    NSIS 产物是 `<productName>_<ver>_x64-setup.exe`，CI 用 `find` 定位真实文件并
    复制/改名为 Release 统一的 `workbuddy-shift_<ver>_x64-setup.exe[.sig]`。不要再按
    旧 slug 写死路径。
+   桌面端登录自启项使用唯一显示名 `WorkBuddy Shift` 与参数 `--hidden`；Windows
+   Windows 为完整 exe 路径加引号。关闭开关会移除 HKCU 的 Run 登录项及
+   `Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run` 下的同名审批值。
+   NSIS 正常卸载清理两项，更新模式保留登录自启设置。
 4. 签名密钥（自动更新用）存放于 `~/.workbuddy-shift/workbuddy-shift-updater.key`，
    构建脚本通过 `TAURI_SIGNING_PRIVATE_KEY` 注入；CI 用仓库 secrets。
 5. 本机 macOS 打包：`pnpm run build:app(:release)`（`scripts/fix-app.sh` 用 glob 定位

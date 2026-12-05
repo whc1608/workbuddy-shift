@@ -1,4 +1,8 @@
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { KeepaliveNotices } from "@/components/keepalive-notices";
+import { useKeepaliveStatus } from "@/hooks/use-keepalive-status";
+import { useVisibleInterval } from "@/hooks/use-visible-interval";
+import { useAccountsStore } from "@/stores/accounts";
 
 import { AccountsHeader } from "./components/accounts-header";
 import { AccountDialogs } from "./components/account-dialogs";
@@ -9,10 +13,18 @@ import { DailyActivityPanel } from "./components/daily-activity-panel";
 import { NoWorkbuddyVariant } from "./components/no-workbuddy-variant";
 import { dailyActivityVisible } from "./daily-activity";
 import { useAccountsPage } from "./hooks/use-accounts-page";
+import { useKeepaliveNow } from "./hooks/use-keepalive-now";
 import { useDailyActivity } from "./signals/use-daily-activity";
 
 export default function AccountsPage() {
   const page = useAccountsPage();
+  const keepalive = useKeepaliveStatus();
+  const keepaliveNow = useKeepaliveNow(page.accounts, page.refreshingCredits || page.checkinAllRunning);
+  const reconcileAccounts = useAccountsStore((state) => state.reconcileAccounts);
+  // 桌面与 WebUI 都重读账号元数据，使已打开的页面跟进后台续期结果。
+  useVisibleInterval(() => void reconcileAccounts().catch(() => {}), 60_000, true, {
+    onShow: () => {},
+  });
   // 每日活跃的状态独立于账号页控制器：它只服务工具栏入口与下方的结果面板，
   // 且只由用户点按钮（+ 确认框）触发，不与签到/刷新共享任何状态。
   const dailyActivity = useDailyActivity();
@@ -64,6 +76,12 @@ export default function AccountsPage() {
             onInstall={() => void page.onInstallCodebuddyCli()}
           />
 
+          <KeepaliveNotices
+            config={keepalive.config}
+            startupEnabled={keepalive.startupEnabled}
+            className="mt-4 rounded-lg border border-warning/40 px-4 py-3"
+          />
+
           {/*
             `mt-7` → `mt-10`：说明文字与「账号」小标题之间原本只有 28px，视觉上跟同一段
             内容挨在一起，看不出「这里是列表的开始」。加大到 40px 后，页头（标题+说明）
@@ -78,6 +96,9 @@ export default function AccountsPage() {
               busy={page.refreshingCredits || page.checkinAllRunning}
               refreshDisabled={page.visibleAccounts.length === 0}
               refreshLabel={page.refreshCreditsLabel}
+              keepaliveBusy={keepaliveNow.running}
+              keepaliveDisabled={page.accounts.length === 0}
+              onKeepaliveNow={() => void keepaliveNow.run()}
               demoMode={page.demoMode}
               onRefresh={() => void page.onRefreshCredits()}
               sort={page.sort}
@@ -92,7 +113,7 @@ export default function AccountsPage() {
             {dailyActivityAvailable && (
               <DailyActivityPanel accounts={page.accounts} controller={dailyActivity} />
             )}
-            <AccountsGrid page={page} />
+            <AccountsGrid page={page} keepaliveConfig={keepalive.config} />
           </section>
         </>
       )}

@@ -143,6 +143,18 @@ pub(crate) async fn api_refresh_token(Json(body): Json<Value>) -> Response {
     json_ok(refresh::refresh_result_meta(&fresh))
 }
 
+/// POST /api/keepalive/run —— 手动串行续期所有可处理账号。
+pub(crate) async fn api_run_keepalive_now() -> Response {
+    // 浏览器断开也继续落盘，避免在上游已轮换、账号库尚未更新时取消刷新。
+    match tokio::spawn(refresh::run_keepalive_now()).await {
+        Ok(summary) => json_ok(summary),
+        Err(error) => json_err(
+            format!("续期任务中断：{error}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 自动轮换（CodeBuddy CLI）
 // ---------------------------------------------------------------------------

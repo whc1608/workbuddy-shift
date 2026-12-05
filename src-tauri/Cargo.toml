@@ -66,6 +66,7 @@ libc = "0.2"
 # DataExchange / Memory 只为托盘「复制诊断信息」写系统剪贴板（见 tray/platform.rs）；
 # 都是该 crate 已有的模块开关，不新增依赖、不改 Cargo.lock。
 [target.'cfg(target_os = "windows")'.dependencies]
+winreg = "0.10.1"
 windows-sys = { version = "0.52", features = [
     "Win32_Foundation",
     "Win32_System_Registry",

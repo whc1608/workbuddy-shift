@@ -164,8 +164,7 @@ export default function SettingsPage() {
           </p>
           {webuiLimited ? (
             <p className="mt-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2 text-xs leading-5 text-muted-foreground">
-              网页版不提供：会话悬浮窗、开机自启、自动更新（桌面版专属）。自动签到、派猫猫旅行与自动轮换
-              由服务端后台执行，关掉网页也会继续跑。
+              会话悬浮窗、开机自启和自动更新由桌面端提供。服务进程常驻时，后台保活、自动签到、派猫猫旅行和自动轮换可无人值守运行。
             </p>
           ) : null}
         </div>

@@ -28,7 +28,8 @@ use serde_json::json;
 
 use listen::{is_loopback, open_target, resolve_listen, LISTEN_ENV_VAR};
 use wb_shift_core::modules::{
-    account, auth_file, checkin, config, process, rotate, travel, update, variant::WbVariant,
+    account, auth_file, checkin, config, process, refresh, rotate, travel, update,
+    variant::WbVariant,
 };
 
 /// CLI 用法说明（`help` / `--help` / `-h`）。
@@ -82,6 +83,16 @@ fn print_usage() {
 /// 签到时间段时固定 30 分钟）；自动轮换按配置间隔执行；
 /// 限额 hook 信号每秒轮询一次、启动时后台默认接入。
 fn spawn_background_loops() {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(refresh::KEEPALIVE_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        loop {
+            let _ = refresh::run_keepalive_cycle().await;
+            interval.tick().await;
+        }
+    });
+
     tokio::spawn(async move {
         if let Err(error) = config::compact_checkin_logs() {
             eprintln!("[签到] 历史日志整理失败: {error}");

@@ -90,6 +90,16 @@ pub async fn http_request(
     http_request_with_proxy(url, method, body, headers, None).await
 }
 
+/// 刷新审计用：与普通请求保持相同响应体，同时返回实际传输层状态码。
+pub(crate) async fn http_request_with_status(
+    url: &str,
+    method: &str,
+    body: Option<Value>,
+    headers: Option<&HashMap<String, String>>,
+) -> (Value, Option<u16>) {
+    http_request_with_proxy_status(url, method, body, headers, None).await
+}
+
 /// 通用 HTTP 请求，可为单次请求显式指定 HTTP/HTTPS 代理。
 pub async fn http_request_with_proxy(
     url: &str,
@@ -98,17 +108,39 @@ pub async fn http_request_with_proxy(
     headers: Option<&HashMap<String, String>>,
     proxy: Option<&str>,
 ) -> Value {
+    http_request_with_proxy_status(url, method, body, headers, proxy)
+        .await
+        .0
+}
+
+async fn http_request_with_proxy_status(
+    url: &str,
+    method: &str,
+    body: Option<Value>,
+    headers: Option<&HashMap<String, String>>,
+    proxy: Option<&str>,
+) -> (Value, Option<u16>) {
     let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
     let client = match proxy.map(str::trim).filter(|value| !value.is_empty()) {
         Some(proxy) => match http_client_builder()
             .proxy(match reqwest::Proxy::all(proxy) {
                 Ok(proxy) => proxy,
-                Err(e) => return json!({"code": -1, "message": format!("代理地址无效: {e}")}),
+                Err(e) => {
+                    return (
+                        json!({"code": -1, "message": format!("代理地址无效: {e}")}),
+                        None,
+                    )
+                }
             })
             .build()
         {
             Ok(client) => client,
-            Err(e) => return json!({"code": -1, "message": format!("代理客户端创建失败: {e}")}),
+            Err(e) => {
+                return (
+                    json!({"code": -1, "message": format!("代理客户端创建失败: {e}")}),
+                    None,
+                )
+            }
         },
         None => http_client().clone(),
     };
@@ -153,22 +185,28 @@ pub async fn http_request_with_proxy(
                 // 依赖它们，改一个字节都会让既有分级失效。
                 Ok(payload) => {
                     if (200..300).contains(&status) {
-                        payload
+                        (payload, Some(status))
                     } else {
                         // 必须把 `WWW-Authenticate` 一起传下去（issue #56）：网关的
                         // 「401 + Bearer error="invalid_token"」是判定「登录已失效」的
                         // 唯一信号，而网页有时被塞在 JSON 的 `message` / `data.message`
                         // 里而不是直接当正文返回。漏传这一项，这条响应就只能落到
                         // 「网关拦截」档，用户看不到「去重新登录」。
-                        sanitize_error_payload(status, payload, www_authenticate.as_deref())
+                        (
+                            sanitize_error_payload(status, payload, www_authenticate.as_deref()),
+                            Some(status),
+                        )
                     }
                 }
                 // 不是 JSON：整页 HTML（登录页 / 网关错误页）、空响应、纯文本。
                 // 统一分类成结构化错误，用户看到的是分类文案，正文只进日志。
-                Err(_) => failure_response_with_auth(status, &text, www_authenticate.as_deref()),
+                Err(_) => (
+                    failure_response_with_auth(status, &text, www_authenticate.as_deref()),
+                    Some(status),
+                ),
             }
         }
-        Err(e) => json!({"code": -1, "message": error_chain(&e)}),
+        Err(e) => (json!({"code": -1, "message": error_chain(&e)}), None),
     }
 }
 
@@ -268,6 +306,9 @@ pub async fn http_request_raw(
 /// 注意这是宽版本（弱关键字含「过期」）；credits 的窄版本语义不同，不合并。
 pub(crate) fn is_unauthorized(resp: &Value) -> bool {
     let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
+    if code == 10085 || resp.get("failureKind").and_then(Value::as_str) == Some("gateway_html") {
+        return false;
+    }
     if code == 401 || code == 403 {
         return true;
     }

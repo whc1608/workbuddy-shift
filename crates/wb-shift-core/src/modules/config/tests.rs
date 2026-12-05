@@ -369,15 +369,32 @@ fn keepalive_policy_migration_only_touches_memory() {
         "读出来的配置必须带上新版本号：{migrated}"
     );
     assert_eq!(
+        migrated
+            .get("keepalive_max_idle_hours")
+            .and_then(Value::as_i64),
+        Some(12),
+        "旧配置必须补齐 12 小时闲置阈值：{migrated}"
+    );
+    assert_eq!(
         std::fs::read(&config_path).unwrap(),
         before,
         "读路径绝不允许写盘（否则打开设置页就是一次配置写入）"
     );
 
+    std::fs::write(
+        &config_path,
+        r#"{"enabled": true, "keepalive_days": 0, "keepalive_policy_version": 1}"#,
+    )
+    .unwrap();
+    let version_one = load_checkin_config_at(&config_path, &logs_path);
+    assert_eq!(version_one["keepalive_days"], json!(7));
+    assert_eq!(version_one["keepalive_max_idle_hours"], json!(12));
+    assert_eq!(version_one[KEEPALIVE_POLICY_VERSION_FIELD], json!(3));
+
     // 已有版本号的 0 是用户的显式选择（关闭后台保活），不得改写。
     std::fs::write(
         &config_path,
-        r#"{"enabled": true, "keepalive_days": 0, "keepalive_policy_version": 2}"#,
+        r#"{"enabled": true, "keepalive_days": 0, "keepalive_max_idle_hours": 96, "keepalive_policy_version": 2}"#,
     )
     .unwrap();
     let explicit_off = load_checkin_config_at(&config_path, &logs_path);
@@ -386,11 +403,32 @@ fn keepalive_policy_migration_only_touches_memory() {
         Some(0),
         "显式关闭必须保持 0：{explicit_off}"
     );
+    assert_eq!(
+        explicit_off
+            .get("keepalive_max_idle_hours")
+            .and_then(Value::as_i64),
+        Some(12),
+        "版本 2 配置补入闲置阈值时仍要保留显式关闭：{explicit_off}"
+    );
+
+    std::fs::write(
+        &config_path,
+        r#"{"enabled": true, "keepalive_days": 0, "keepalive_max_idle_hours": 24, "keepalive_policy_version": 3}"#,
+    )
+    .unwrap();
+    let version_three = load_checkin_config_at(&config_path, &logs_path);
+    assert_eq!(version_three["keepalive_days"], json!(0));
+    assert_eq!(version_three["keepalive_max_idle_hours"], json!(24));
+    assert_eq!(version_three[KEEPALIVE_POLICY_VERSION_FIELD], json!(3));
 
     // 存量非 0 值不受迁移影响（只补版本号）。
     std::fs::write(&config_path, r#"{"enabled": true, "keepalive_days": 3}"#).unwrap();
     let kept = load_checkin_config_at(&config_path, &logs_path);
     assert_eq!(kept.get("keepalive_days").and_then(Value::as_i64), Some(3));
+    assert_eq!(
+        kept.get("keepalive_max_idle_hours").and_then(Value::as_i64),
+        Some(12)
+    );
     assert_eq!(
         kept.get(KEEPALIVE_POLICY_VERSION_FIELD)
             .and_then(Value::as_i64),
@@ -1537,9 +1575,11 @@ async fn http_request_classifies_apisix_401_bearer_invalid_token_as_login_expire
         spawn_http_response_once("401 Authorization Required", &headers, APISIX_401_HTML).await;
 
     let url = format!("http://{addr}/v2/billing/meter");
-    let result = http_request(&url, "GET", None, None).await;
+    let (result, http_status) =
+        super::http::http_request_with_status(&url, "GET", None, None).await;
     server.await.expect("server task finished");
 
+    assert_eq!(http_status, Some(401));
     assert_eq!(result["code"], 401, "{result}");
     assert_eq!(result["message"], "登录已失效，需要重新登录", "{result}");
     assert_eq!(result[FAILURE_KIND_FIELD], "login_expired", "{result}");

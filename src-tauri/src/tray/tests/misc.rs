@@ -217,6 +217,15 @@ fn tooltip_when_no_accounts() {
 }
 
 #[test]
+fn keepalive_tooltip_reports_overdue_account_count() {
+    assert_eq!(keepalive_tooltip_label(0), None);
+    assert_eq!(
+        keepalive_tooltip_label(3).as_deref(),
+        Some("账号续期逾期 3 个")
+    );
+}
+
+#[test]
 fn tooltip_when_accounts_missing() {
     assert_eq!(format_checkin_tooltip(&json!({})), "没有可签到的账号");
 }

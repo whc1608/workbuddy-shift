@@ -11,6 +11,7 @@ export * from "./app";
 export * from "./daily-activity";
 export * from "./session";
 export * from "./stats";
+export * from "./keepalive";
 export * from "./token-history";
 export * from "./storage";
 export * from "./settings-sync";

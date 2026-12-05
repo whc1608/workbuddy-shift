@@ -61,6 +61,36 @@ fn travel_endpoint(_account: &Value) -> &'static str {
 
 pub(super) use crate::modules::config::is_unauthorized;
 
+fn travel_hop(path: &str) -> &'static str {
+    if path.ends_with("/config") {
+        "config"
+    } else if path.ends_with("/status") {
+        "status"
+    } else if path.ends_with("/depart") {
+        "dispatch"
+    } else if path.ends_with("/claim") {
+        "claim"
+    } else {
+        "other"
+    }
+}
+
+async fn send_travel_request(
+    account: &Value,
+    url: &str,
+    hop: &str,
+    method: &str,
+    body: Option<Value>,
+) -> Value {
+    let headers = build_travel_headers(account);
+    let (response, status) =
+        crate::modules::config::http_request_with_status(url, method, body, Some(&headers)).await;
+    crate::modules::refresh_audit::record_unauthorized_hop(
+        account, "travel", hop, status, &response,
+    );
+    response
+}
+
 /// 账号没有任何可用登录凭据时的**可行动**文案（不把用户引向代理 / 网关）。
 ///
 /// 判据见 [`has_any_credential`]（与积分 / 签到共用同一份实现）。旅行链路（配置 / 状态 /
@@ -96,28 +126,35 @@ async fn travel_request_with_account(
         );
     }
     let url = format!("{}{path}", travel_endpoint(&working_account));
-    let headers = build_travel_headers(&working_account);
-    let mut resp = http_request(&url, method, body.clone(), Some(&headers)).await;
+    let hop = travel_hop(path);
+    let mut resp = send_travel_request(&working_account, &url, hop, method, body.clone()).await;
     if crate::modules::at_rest::is_temp(&working_account) {
         // 临时副本的令牌来自客户端：401 只重读 live 一次，**绝不**调刷新接口。
         if is_unauthorized(&resp) {
             if let Some(fresh) =
                 crate::modules::at_rest::reread_after_unauthorized(&working_account)
             {
-                let headers = build_travel_headers(&fresh);
-                resp = http_request(&url, method, body, Some(&headers)).await;
+                resp = send_travel_request(&fresh, &url, hop, method, body).await;
                 working_account = fresh;
             }
         }
         return (resp, working_account);
     }
-    if is_unauthorized(&resp)
-        && crate::modules::refresh::should_retry_refresh_on_unauthorized(&working_account)
-    {
-        let refreshed = refresh_account_token(working_account).await;
-        let headers = build_travel_headers(&refreshed);
-        resp = http_request(&url, method, body, Some(&headers)).await;
-        working_account = refreshed;
+    if is_unauthorized(&resp) {
+        if let Some(refreshed) = crate::modules::refresh::refresh_after_unauthorized(
+            working_account.clone(),
+            RefreshTrigger::Travel,
+        )
+        .await
+        {
+            let revoked = crate::modules::refresh::refresh_result_is_revoked(&refreshed);
+            working_account = refreshed;
+            if !revoked {
+                resp = send_travel_request(&working_account, &url, hop, method, body).await;
+                // 刷新换来新凭据、重试仍 401/403 ⇒ 拒绝来自网关而非凭据过期（断路器上锁）。
+                crate::modules::refresh::note_gateway_rejection(&working_account, hop, None, &resp);
+            }
+        }
     }
     (resp, working_account)
 }
@@ -304,4 +341,19 @@ pub(super) async fn claim_travel(account: Value, record_id: i64) -> (Value, Valu
         }),
         account,
     )
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn refresh_audit_identifies_travel_request_hops() {
+        assert_eq!(travel_hop(&format!("{TRAVEL_API_PREFIX}/config")), "config");
+        assert_eq!(travel_hop(&format!("{TRAVEL_API_PREFIX}/status")), "status");
+        assert_eq!(
+            travel_hop(&format!("{TRAVEL_API_PREFIX}/depart")),
+            "dispatch"
+        );
+    }
 }

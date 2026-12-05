@@ -131,6 +131,7 @@ export interface SaveCommit<T> {
 /** 签到数字参数（后端不做范围校验，前端按这里的边界收敛后提交）。 */
 export const CHECKIN_NUMBER_FIELDS = {
   keepalive_days: { label: "保活阈值", min: 0, max: 90 },
+  keepalive_max_idle_hours: { label: "最大闲置续期间隔", min: 1, max: 720 },
   lazy_refresh_hours: { label: "惰性刷新", min: 1, max: 72 },
 } as const satisfies Record<string, NumberFieldSpec>;
 

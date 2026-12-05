@@ -107,10 +107,29 @@ async fn checkin_request_once_with_account(
     if is_unauthorized(&resp)
         && crate::modules::refresh::should_retry_refresh_on_unauthorized(&working_account)
     {
-        let refreshed = refresh_account_token(working_account).await;
-        let headers = build_auth_headers(&refreshed);
-        resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
-        working_account = refreshed;
+        // 走 `refresh_after_unauthorized`（而不是直接 `refresh_account_token_with_trigger`）：
+        // 401 强刷必须占用同一份 10 分钟预约、并留下候选快照，断路器才能判定
+        // 「刷新成功但重试仍被拒」。
+        if let Some(refreshed) = crate::modules::refresh::refresh_after_unauthorized(
+            working_account.clone(),
+            RefreshTrigger::Checkin,
+        )
+        .await
+        {
+            let revoked = crate::modules::refresh::refresh_result_is_revoked(&refreshed);
+            working_account = refreshed;
+            if !revoked {
+                let headers = build_auth_headers(&working_account);
+                resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
+                // 刷新换来新凭据、重试仍 401/403 ⇒ 拒绝来自网关而非凭据过期（断路器上锁）。
+                crate::modules::refresh::note_gateway_rejection(
+                    &working_account,
+                    path.rsplit('/').next().unwrap_or("checkin"),
+                    None,
+                    &resp,
+                );
+            }
+        }
     }
     (resp, working_account)
 }

@@ -14,6 +14,7 @@ export interface CheckinConfig {
   start_hour?: number;
   end_hour?: number;
   keepalive_days: number;
+  keepalive_max_idle_hours: number;
   lazy_refresh_hours: number;
   /**
    * 出厂默认值（纯增量字段，来自 `get_*_config` 的回包）。

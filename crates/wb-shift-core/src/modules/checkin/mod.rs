@@ -39,7 +39,8 @@ use crate::modules::config::{
     add_checkin_log, http_request, is_route_missing, load_checkin_config, load_checkin_logs,
     now_ms, parse_clock, RunFlagGuard, CHECKIN_API_PREFIX,
 };
-use crate::modules::refresh::{ensure_fresh_token, refresh_account_token};
+use crate::modules::refresh::ensure_fresh_token_with_trigger;
+use crate::modules::refresh_audit::RefreshTrigger;
 use crate::modules::variant::WbVariant;
 
 mod cycle;

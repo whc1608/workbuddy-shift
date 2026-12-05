@@ -1,4 +1,9 @@
 //! HTTP 取数层：鉴权 POST、域名/路径选择、响应状态判定与三类资源接口编排。
+//!
+//! 文件规模豁免（>500 行）：请求候选回落、触发源透传、同账号 401 单次刷新与重试结果共用一套
+//! 上下文。拆开会让「最多刷新一次」的守卫和对应响应分支分离，最坏会用旧 RT 重试并漏记失败阶段。
+//! 下一次增加第四类资源接口或改路径回落时，按 endpoint runner 与请求守卫拆分并保留共享状态对象；
+//! 四项登记在 docs/ARCHITECTURE.md 的长文件表。
 
 use super::*;
 
@@ -53,6 +58,24 @@ pub(super) const FREE_PACKAGE_CODES: &[&str] = &[
     "TCACA_code_040_mi9rCYg46x",
 ];
 
+pub(super) fn credits_hop(url: &str) -> &'static str {
+    if url.ends_with(RESOURCE_SUMMARY_PATH) {
+        "summary"
+    } else if url.ends_with(RESOURCE_PAID_PACKAGES_PATH) {
+        "paid_packages"
+    } else if url.ends_with(RESOURCE_FREE_PACKAGES_PATH) {
+        "free_packages"
+    } else if url.ends_with(ENTERPRISE_USAGE_PATH) {
+        "enterprise_usage"
+    } else if url.ends_with(ENTERPRISE_ACCOUNTS_PATH) {
+        "enterprise_accounts"
+    } else if url.ends_with(USER_RESOURCE_SUFFIX) {
+        "legacy_resource"
+    } else {
+        "other"
+    }
+}
+
 pub(super) fn response_error(response: &Value) -> String {
     let nested = response.get("data").filter(|value| value.is_object());
     let code = response_code(response).unwrap_or(-1);
@@ -99,7 +122,8 @@ pub(super) fn is_success(response: &Value) -> bool {
 pub(super) fn is_unauthorized(response: &Value) -> bool {
     let code = response_code(response).unwrap_or(-1);
     // 网关 WAF 10085 是客户端指纹拦截，不是 token 过期；刷新无效。
-    if code == 10085 {
+    if code == 10085 || response.get("failureKind").and_then(Value::as_str) == Some("gateway_html")
+    {
         return false;
     }
     if code == 401 || code == 403 {
@@ -131,7 +155,16 @@ pub(crate) async fn authenticated_post_with_account(
     url: &str,
     body: Value,
 ) -> (Value, Value) {
-    authenticated_request(account, url, "POST", Some(body), true).await
+    authenticated_post_with_account_and_trigger(account, url, body, RefreshTrigger::Credits).await
+}
+
+pub(crate) async fn authenticated_post_with_account_and_trigger(
+    account: Value,
+    url: &str,
+    body: Value,
+    trigger: RefreshTrigger,
+) -> (Value, Value) {
+    authenticated_request(account, url, "POST", Some(body), true, trigger).await
 }
 
 /// 发起需要账号身份的 JSON POST 请求。
@@ -164,9 +197,26 @@ async fn send_req(
     } else {
         build_auth_headers(account)
     };
-    let response = http_request(url, method, body.cloned(), Some(&headers)).await;
+    let send = || async {
+        let (response, status) = crate::modules::config::http_request_with_status(
+            url,
+            method,
+            body.cloned(),
+            Some(&headers),
+        )
+        .await;
+        crate::modules::refresh_audit::record_unauthorized_hop(
+            account,
+            "credits",
+            credits_hop(url),
+            status,
+            &response,
+        );
+        response
+    };
+    let response = send().await;
     if method == "POST" && is_transport_error(&response) {
-        http_request(url, method, body.cloned(), Some(&headers)).await
+        send().await
     } else {
         response
     }
@@ -178,6 +228,7 @@ async fn authenticated_request(
     method: &str,
     body: Option<Value>,
     res_hdrs: bool,
+    trigger: RefreshTrigger,
 ) -> (Value, Value) {
     // R6-06：先尝试用本机 live 凭据解出临时副本（信封账号 + 只读开关打开时才生效）；
     // 解不出来才回退信封提示（issue #94 的文案与形状逐字不变）。
@@ -199,13 +250,25 @@ async fn authenticated_request(
         return (resp, working_account);
     }
     let config = load_checkin_config();
-    working_account = ensure_fresh_token(working_account, &config).await;
+    working_account = ensure_fresh_token_with_trigger(working_account, &config, trigger).await;
     let mut resp = send_req(&working_account, url, method, body.as_ref(), res_hdrs).await;
-    if is_unauthorized(&resp)
-        && crate::modules::refresh::should_retry_refresh_on_unauthorized(&working_account)
-    {
-        working_account = refresh_account_token(working_account).await;
-        resp = send_req(&working_account, url, method, body.as_ref(), res_hdrs).await;
+    if is_unauthorized(&resp) {
+        if let Some(refreshed) =
+            crate::modules::refresh::refresh_after_unauthorized(working_account.clone(), trigger)
+                .await
+        {
+            working_account = refreshed;
+            if !crate::modules::refresh::refresh_result_is_revoked(&working_account) {
+                resp = send_req(&working_account, url, method, body.as_ref(), res_hdrs).await;
+                // 刷新换来新凭据、重试仍 401/403 ⇒ 拒绝来自网关而非凭据过期（断路器上锁）。
+                crate::modules::refresh::note_gateway_rejection(
+                    &working_account,
+                    credits_hop(url),
+                    None,
+                    &resp,
+                );
+            }
+        }
     }
     (resp, working_account)
 }
@@ -342,7 +405,15 @@ async fn retry_new_response_if_unauthorized(
     body: Value,
 ) -> Value {
     if is_unauthorized(&response) {
-        post_with_fallback(account, paths, body).await
+        let retried = post_with_fallback(account, paths, body).await;
+        // 刷新换来新凭据、重试仍 401/403 ⇒ 拒绝来自网关而非凭据过期（断路器上锁）。
+        crate::modules::refresh::note_gateway_rejection(
+            account,
+            paths.first().map_or("other", |path| credits_hop(path)),
+            None,
+            &retried,
+        );
+        retried
     } else {
         response
     }
@@ -350,9 +421,12 @@ async fn retry_new_response_if_unauthorized(
 
 /// 统一惰性刷新后并行请求三类新资源接口；若任一路返回未授权，只刷新一次，
 /// 然后仅重试该分支，避免三个 future 同时刷新并覆盖账号库中的 token。
-pub(super) async fn fetch_new_resource_responses(account: &Value) -> NewResourceResponses {
+pub(super) async fn fetch_new_resource_responses(
+    account: &Value,
+    trigger: RefreshTrigger,
+) -> NewResourceResponses {
     let config = load_checkin_config();
-    let working_account = ensure_fresh_token(account.clone(), &config).await;
+    let working_account = ensure_fresh_token_with_trigger(account.clone(), &config, trigger).await;
     // 路径候选按档位生成（国际版先 /billing/meter/... 再回落 /v2/billing/meter/...）。
     let variant = variant_of(&working_account);
     let summary_paths = variant.billing_paths(RESOURCE_SUMMARY_PATH);
@@ -377,7 +451,9 @@ pub(super) async fn fetch_new_resource_responses(account: &Value) -> NewResource
         };
     }
 
-    if !crate::modules::refresh::should_retry_refresh_on_unauthorized(&working_account) {
+    let Some(refreshed) =
+        crate::modules::refresh::refresh_after_unauthorized(working_account.clone(), trigger).await
+    else {
         return NewResourceResponses {
             account: working_account,
             summary,
@@ -385,8 +461,16 @@ pub(super) async fn fetch_new_resource_responses(account: &Value) -> NewResource
             free,
             refresh_attempted: false,
         };
+    };
+    if crate::modules::refresh::refresh_result_is_revoked(&refreshed) {
+        return NewResourceResponses {
+            account: refreshed,
+            summary,
+            paid,
+            free,
+            refresh_attempted: true,
+        };
     }
-    let refreshed = refresh_account_token(working_account).await;
     let (summary, paid, free) = tokio::join!(
         retry_new_response_if_unauthorized(&refreshed, summary, &summary_paths, summary_body),
         retry_new_response_if_unauthorized(&refreshed, paid, &paid_paths, paid_body),
@@ -436,15 +520,32 @@ pub(super) fn uses_three_endpoint_query(variant: WbVariant) -> bool {
 ///
 /// 不能复用「三路已刷新账号」的前提——国际版不经过 `fetch_new_resource_responses`，
 /// 必须自己完成惰性刷新与 401 后最多一次的 token 刷新。
-pub(super) async fn fetch_legacy_credit(account: &Value, now: i64) -> Value {
+pub(super) async fn fetch_legacy_credit(
+    account: &Value,
+    now: i64,
+    trigger: RefreshTrigger,
+) -> Value {
     let config = load_checkin_config();
-    let mut working_account = ensure_fresh_token(account.clone(), &config).await;
+    let mut working_account =
+        ensure_fresh_token_with_trigger(account.clone(), &config, trigger).await;
     let mut response = fetch_legacy_user_resource(&working_account).await;
-    if is_unauthorized(&response)
-        && crate::modules::refresh::should_retry_refresh_on_unauthorized(&working_account)
-    {
-        working_account = refresh_account_token(working_account).await;
-        response = fetch_legacy_user_resource(&working_account).await;
+    if is_unauthorized(&response) {
+        if let Some(refreshed) =
+            crate::modules::refresh::refresh_after_unauthorized(working_account.clone(), trigger)
+                .await
+        {
+            working_account = refreshed;
+            if !crate::modules::refresh::refresh_result_is_revoked(&working_account) {
+                response = fetch_legacy_user_resource(&working_account).await;
+                // 刷新换来新凭据、重试仍 401/403 ⇒ 拒绝来自网关而非凭据过期（断路器上锁）。
+                crate::modules::refresh::note_gateway_rejection(
+                    &working_account,
+                    credits_hop(USER_RESOURCE_SUFFIX),
+                    None,
+                    &response,
+                );
+            }
+        }
     }
     legacy_credit_result(&working_account, &response, now)
 }
@@ -468,6 +569,7 @@ pub(super) async fn fetch_enterprise_credit(
     mut account: Value,
     enterprise_id: &str,
     now: i64,
+    trigger: RefreshTrigger,
 ) -> Value {
     if let Some(object) = account.as_object_mut() {
         // 补拉场景账号数据里没有 enterpriseId：先注入再发请求，
@@ -479,16 +581,19 @@ pub(super) async fn fetch_enterprise_credit(
     }
     let url = format!("{}{ENTERPRISE_USAGE_PATH}", request_base_for(&account));
     let (response, updated_account) =
-        authenticated_post_with_account(account, &url, json!({})).await;
+        authenticated_post_with_account_and_trigger(account, &url, json!({}), trigger).await;
     enterprise_credit_result(&updated_account, &response, now)
 }
 
 /// `type` 兜底判定为企业版但账号数据缺 `enterpriseId`（如历史备份）时，
 /// 从 `/console/accounts` 补拉一次（对齐 WorkDaddy `resolveEnterpriseId`）。
 /// 按惰性策略保证 token 新鲜并在 401 且允许重试时刷新一次，返回 `(enterpriseId, 更新后账号)`。
-pub(super) async fn resolve_enterprise_id(account: Value) -> (Option<String>, Value) {
+pub(super) async fn resolve_enterprise_id(
+    account: Value,
+    trigger: RefreshTrigger,
+) -> (Option<String>, Value) {
     let url = format!("{}{ENTERPRISE_ACCOUNTS_PATH}", request_base_for(&account));
     let (response, working_account) =
-        authenticated_request(account, &url, "GET", None, false).await;
+        authenticated_request(account, &url, "GET", None, false, trigger).await;
     (enterprise_id_from_accounts(&response), working_account)
 }

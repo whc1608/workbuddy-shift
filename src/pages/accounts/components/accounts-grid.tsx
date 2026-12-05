@@ -6,7 +6,7 @@ import {
   shouldShowDecryptWriteHint,
 } from "@/components/account-card/decrypt-write-hint";
 import { displayName } from "@/lib/account-display";
-import type { AccountMeta, AppStatus } from "@/lib/types";
+import type { AccountMeta, AppStatus, CheckinConfig } from "@/lib/types";
 import { variantAppName, variantDownloadDomain } from "@/lib/variant";
 import { cn } from "@/lib/utils";
 
@@ -25,7 +25,13 @@ function isWorkbuddyCurrent(account: AccountMeta, current: AppStatus["current"] 
  *
  * 卡片 props 全部来自账号页控制器，保证与弹窗、工具栏共用同一份状态快照。
  */
-export function AccountsGrid({ page }: { page: AccountsPageController }) {
+export function AccountsGrid({
+  page,
+  keepaliveConfig,
+}: {
+  page: AccountsPageController;
+  keepaliveConfig: CheckinConfig | null;
+}) {
   const {
     loading,
     visibleAccounts,
@@ -128,6 +134,7 @@ export function AccountsGrid({ page }: { page: AccountsPageController }) {
           creditPriority={account.id === priorityAccountId}
           // R9-07：信封账号的 chip 按「有效读取能力」显示，判据是这份全局配置。
           credentialConfig={credentialConfig.config}
+          keepaliveConfig={keepaliveConfig}
           workbuddyActive={enabledTools.workbuddy && isWorkbuddyCurrent(account, current)}
           codebuddyCliConfigured={codebuddyCli?.configured && !codebuddyCli.migrationRequired && !codebuddyCli.syncPending && !codebuddyCli.syncInProgress}
           codebuddyCliActive={enabledTools.codebuddyCli && account.id === cliCurrentAccountId}

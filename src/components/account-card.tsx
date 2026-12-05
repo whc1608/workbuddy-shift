@@ -18,6 +18,7 @@ export function AccountCard(props: AccountCardProps) {
     codebuddyCnIdeActive,
     compact = false,
     creditPriority,
+    keepaliveConfig,
     jetbrainsActive,
     rateLimits,
     rateLimitBorrowed,
@@ -49,6 +50,11 @@ export function AccountCard(props: AccountCardProps) {
     const timer = window.setInterval(() => setNow(Date.now()), 60_000);
     return () => window.clearInterval(timer);
   }, [lastUsedAt]);
+  useEffect(() => {
+    if (!keepaliveConfig || keepaliveConfig.keepalive_days <= 0 || account.needsRelogin) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, [account.needsRelogin, keepaliveConfig]);
   const name = displayName(account);
   const avatarClass = avatarTone(name);
   const activeProductCount = [workbuddyActive, codebuddyCliActive, codebuddyCnIdeActive, vscodeExtActive, jetbrainsActive].filter(Boolean).length;
@@ -68,6 +74,7 @@ export function AccountCard(props: AccountCardProps) {
               compact={compact}
               creditPriority={creditPriority}
               credentialConfig={props.credentialConfig}
+              keepaliveConfig={keepaliveConfig}
               now={now}
               onEditMark={props.onShowMark ? () => props.onShowMark?.(props.account) : undefined}
               rateLimits={rateLimits}

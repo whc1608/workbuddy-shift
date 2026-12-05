@@ -269,6 +269,7 @@ pub fn router(state: SharedState) -> Router {
             post(api_restore_settings_sync_backup),
         )
         .route("/api/refresh-token", post(api_refresh_token))
+        .route("/api/keepalive/run", post(api_run_keepalive_now))
         // 设置页「关于 / 设置包」：数据目录只读回路径；导出与导入走同一份 core 白名单校验
         // （导入任一键非法即整体拒绝、零写入，见 config/configs/bundle.rs）。
         .route("/api/data-dir", get(api_data_dir))

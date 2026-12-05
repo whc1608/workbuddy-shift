@@ -95,7 +95,7 @@ pub async fn checkin_account(account: &Value) -> Value {
         crate::modules::at_rest::AccessMode::Write,
     );
     let account = resolved.as_ref().unwrap_or(account);
-    let acc = ensure_fresh_token(account.clone(), &cfg).await;
+    let acc = ensure_fresh_token_with_trigger(account.clone(), &cfg, RefreshTrigger::Checkin).await;
     let variant = variant_of(&acc).as_str();
     let (status, acc) = get_checkin_status_with_account(acc).await;
     match decide_from_status(&status) {

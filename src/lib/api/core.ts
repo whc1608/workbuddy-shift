@@ -168,6 +168,7 @@ const ROUTES: Record<string, Route> = {
   run_rotate: { method: "POST", path: "/api/rotate/run" },
   get_rotate_logs: { method: "GET", path: "/api/rotate/logs" },
   refresh_account_token: { method: "POST", path: "/api/refresh-token" },
+  run_keepalive_now: { method: "POST", path: "/api/keepalive/run" },
   get_github_config: { method: "GET", path: "/api/update/config" },
   save_github_config: { method: "POST", path: "/api/update/config" },
   check_update: { method: "GET", path: "/api/update/check" },

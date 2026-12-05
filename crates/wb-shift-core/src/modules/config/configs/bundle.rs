@@ -158,6 +158,7 @@ fn field_spec(key: &str) -> &'static [(&'static str, FieldKind)] {
         ("start_hour", FieldKind::Integer),
         ("end_hour", FieldKind::Integer),
         ("keepalive_days", FieldKind::Integer),
+        ("keepalive_max_idle_hours", FieldKind::Integer),
         ("lazy_refresh_hours", FieldKind::Integer),
     ];
     const TRAVEL: &[(&str, FieldKind)] = &[("enabled", FieldKind::Bool)];
@@ -280,7 +281,7 @@ fn validate_config(key: &str, value: &Value) -> Result<Value, String> {
     };
     let spec = field_spec(key);
     for (name, _) in spec {
-        if !map.contains_key(*name) {
+        if !map.contains_key(*name) && *name != "keepalive_max_idle_hours" {
             return Err(format!(
                 "设置包里的 {key} 缺少字段 {name}（不完整的配置），已拒绝导入"
             ));
@@ -463,6 +464,7 @@ mod tests {
             "start_hour": 6,
             "end_hour": 12,
             "keepalive_days": keepalive_days,
+            "keepalive_max_idle_hours": 12,
             "lazy_refresh_hours": 12,
         })
     }
@@ -479,6 +481,7 @@ mod tests {
                 "start_hour": 6,
                 "end_hour": 12,
                 "keepalive_days": 3,
+                "keepalive_max_idle_hours": 24,
                 "lazy_refresh_hours": 12,
             }))
             .expect("序列化签到配置"),
@@ -821,6 +824,32 @@ mod tests {
                 .and_then(Value::as_i64),
             Some(KEEPALIVE_POLICY_VERSION)
         );
+    }
+
+    #[test]
+    fn import_older_bundle_without_idle_threshold_uses_default() {
+        let paths = temp_paths("import-v2-without-idle-threshold");
+        let mut checkin = checkin_payload(0);
+        checkin
+            .as_object_mut()
+            .expect("checkin 配置对象")
+            .remove("keepalive_max_idle_hours");
+        import_settings_bundle_at(
+            &paths,
+            &json!({
+                "version": 2,
+                "configs": { "checkin": checkin },
+            }),
+            1_700_000_000_000,
+        )
+        .expect("旧格式设置包缺少新字段时应使用默认值");
+
+        let written: Value = serde_json::from_str(
+            &std::fs::read_to_string(&paths.checkin_config).expect("读取签到配置"),
+        )
+        .expect("解析签到配置");
+        assert_eq!(written["keepalive_days"], json!(0));
+        assert_eq!(written["keepalive_max_idle_hours"], json!(12));
     }
 
     /// 版本 2 的包**原样往返**：导出（0 = 关闭）→ 导入后仍是 0。

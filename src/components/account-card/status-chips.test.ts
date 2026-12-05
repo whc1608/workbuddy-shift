@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import type { AccountMeta, CredentialConfig } from "@/lib/types";
+import type { AccountMeta, CheckinConfig, CredentialConfig } from "@/lib/types";
 
 import {
   AccountStatusChips,
@@ -59,17 +59,40 @@ function config(overrides: Partial<CredentialConfig> = {}): CredentialConfig {
 }
 
 /** 渲染卡片头部的状态区（其余 chip 都不触发，只看凭据相关的那个）。 */
-function render(accountMeta: AccountMeta, credentialConfig?: CredentialConfig | null): string {
+function render(
+  accountMeta: AccountMeta,
+  credentialConfig?: CredentialConfig | null,
+  keepaliveConfig?: CheckinConfig,
+): string {
   return renderToStaticMarkup(
     createElement(AccountStatusChips, {
       account: accountMeta,
       activeProductCount: 0,
       compact: false,
       credentialConfig,
+      keepaliveConfig,
       now: Date.now(),
     }),
   );
 }
+
+it("经真实卡片状态组件显示 25 小时逾期，续期后自动清除", () => {
+  const keepalive = {
+    enabled: false,
+    checkin_start: "",
+    checkin_end: "",
+    keepalive_days: 7,
+    keepalive_max_idle_hours: 12,
+    lazy_refresh_hours: 24,
+  };
+  const hour = 3_600_000;
+  const overdue = account({ refreshedAt: Date.now() - 25 * hour });
+  expect(render(overdue, null, keepalive)).toContain("已 25 小时未续期");
+  expect(render({ ...overdue, refreshedAt: Date.now() - hour }, null, keepalive))
+    .not.toContain("小时未续期");
+  expect(render({ ...overdue, needsRelogin: true }, null, keepalive))
+    .not.toContain("小时未续期");
+});
 
 describe("失效提示的恢复路径（R6-05）", () => {
   it("hint 不再提「从本机导入」，改为「删除该账号后重新 OAuth 扫码」", () => {
@@ -105,6 +128,8 @@ describe("信封凭据账号的 chip（R6-02 + R9-07）", () => {
 
     expect(html).toContain(ENCRYPTED_CREDENTIAL_LABEL);
     expect(html).toContain(ENCRYPTED_CREDENTIAL_HINT);
+    expect(html).toContain("无法自动保活");
+    expect(html).toContain("后台无法自动续期");
     expect(html).not.toContain(DECRYPTABLE_CREDENTIAL_LABEL);
     expect(html).not.toContain(NEEDS_RELOGIN_LABEL);
     expect(html).not.toContain(LEGACY_HINT_KEYWORD);
@@ -129,6 +154,7 @@ describe("信封凭据账号的 chip（R6-02 + R9-07）", () => {
 
       expect(html, `platformProbe=${probe}`).toContain(DECRYPTABLE_CREDENTIAL_LABEL);
       expect(html).toContain(DECRYPTABLE_CREDENTIAL_HINT);
+      expect(html).toContain("无法自动保活");
       expect(html).not.toContain(ENCRYPTED_CREDENTIAL_LABEL);
       expect(html).not.toContain(NEEDS_RELOGIN_LABEL);
     }
@@ -153,6 +179,7 @@ describe("信封凭据账号的 chip（R6-02 + R9-07）", () => {
 
     expect(html).toContain(ENCRYPTED_CREDENTIAL_LABEL);
     expect(html).toContain(ENCRYPTED_CREDENTIAL_PROBE_FAILED_HINT);
+    expect(html).toContain("无法自动保活");
     expect(html).not.toContain(DECRYPTABLE_CREDENTIAL_LABEL);
   });
 

@@ -16,14 +16,21 @@ use crate::modules::locks;
 /// 兼容约束（改动前先读一遍）：
 /// - 存量用户文件里的 `0` 大概率是 `save_checkin_config` 把出厂默认值固化下来的整份配置
 ///   （保存路径写的是 `merge_checkin_config` 的结果），不能当成「用户显式关闭」；
-/// - 反向同理：文件里带 `>= 2` 时那个 0 就是用户的显式选择，读路径一个字节都不许改写。
-pub const KEEPALIVE_POLICY_VERSION: i64 = 2;
+/// - 反向同理：文件里带 `>= 2` 时那个 0 就是用户的显式选择，读路径一个字节都不许改写；
+/// - 版本 3 增加闲置阈值；版本 2 的显式关闭必须继续保留。
+pub const KEEPALIVE_POLICY_VERSION: i64 = 3;
 
 /// 内部字段名：保活政策版本（**不进设置页、不进设置包**）。
 pub const KEEPALIVE_POLICY_VERSION_FIELD: &str = "keepalive_policy_version";
 
 /// `keepalive_days` 出厂默认值（天）：`expiresAt` 剩余不足 7 天即进入保活候选。
 pub const KEEPALIVE_DEFAULT_DAYS: i64 = 7;
+
+/// 闲置保活的默认间隔（小时）。
+pub const KEEPALIVE_MAX_IDLE_HOURS_DEFAULT: i64 = 12;
+
+/// 闲置保活间隔的上界（小时）。
+pub const KEEPALIVE_MAX_IDLE_HOURS_MAX: i64 = 720;
 
 /// `keepalive_shard_days` 出厂默认值（天）：把「同一天集中到期」摊到 7 个分片日上。
 pub const KEEPALIVE_SHARD_DAYS_DEFAULT: i64 = 7;
@@ -57,6 +64,7 @@ pub(crate) fn checkin_config_with_enabled(enabled: bool) -> Value {
         "start_hour": 6,
         "end_hour": 12,
         "keepalive_days": KEEPALIVE_DEFAULT_DAYS,
+        "keepalive_max_idle_hours": KEEPALIVE_MAX_IDLE_HOURS_DEFAULT,
         "keepalive_shard_days": KEEPALIVE_SHARD_DAYS_DEFAULT,
         KEEPALIVE_POLICY_VERSION_FIELD: KEEPALIVE_POLICY_VERSION,
         "lazy_refresh_hours": 24,
@@ -110,6 +118,9 @@ pub(crate) fn apply_checkin_config(merged: &mut Value, input: &Value) {
         if let Some(value) = map.get(key).and_then(Value::as_i64) {
             merged[key] = json!(value);
         }
+    }
+    if let Some(hours) = map.get("keepalive_max_idle_hours").and_then(Value::as_i64) {
+        merged["keepalive_max_idle_hours"] = json!(hours.clamp(1, KEEPALIVE_MAX_IDLE_HOURS_MAX));
     }
     // `keepalive_policy_version` 是**内部**字段：只由本工具写入，绝不从入参采信。否则一份
     // 旧前端回传（或手工编辑）的配置只要省掉它，读路径就会把用户显式选的 0 重新解释成
@@ -165,9 +176,7 @@ pub(crate) fn load_checkin_config_at(config_path: &Path, logs_path: &Path) -> Va
 /// - 读配置（[`migrate_legacy_keepalive`]）：文件里有没有 `keepalive_policy_version`；
 /// - 导入设置包（`configs::bundle`）：包版本是不是 < 2。
 ///
-/// 只改 `keepalive_days` 一个字段：`0` 在旧语义里是「不筛选」，在新语义里是「关闭」，
-/// 而「不筛选」等价于新默认 7 天。其它值（含负数的历史脏值）在旧语义下同样是「全量」，
-/// 因此判据用 `<= 0`。
+/// 旧语义的 `keepalive_days <= 0` 沿用原迁移规则，按 7 天处理。
 pub(crate) fn rewrite_legacy_keepalive_days(cfg: &mut Value, legacy_semantics: bool) -> bool {
     if !legacy_semantics {
         return false;
@@ -199,7 +208,10 @@ pub(crate) fn migrate_legacy_keepalive(merged: &mut Value, raw_input: Option<&Va
         .and_then(|value| value.get(KEEPALIVE_POLICY_VERSION_FIELD))
         .and_then(Value::as_i64)
         .unwrap_or(0);
-    rewrite_legacy_keepalive_days(merged, stored_version < KEEPALIVE_POLICY_VERSION);
+    rewrite_legacy_keepalive_days(merged, stored_version < 2);
+    if stored_version < KEEPALIVE_POLICY_VERSION {
+        merged["keepalive_max_idle_hours"] = json!(KEEPALIVE_MAX_IDLE_HOURS_DEFAULT);
+    }
     merged[KEEPALIVE_POLICY_VERSION_FIELD] = json!(KEEPALIVE_POLICY_VERSION);
 }
 

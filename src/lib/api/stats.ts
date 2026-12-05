@@ -6,6 +6,7 @@ import type {
   CheckinResult,
   CreditExpiry,
   CreditStatistics,
+  KeepaliveNowSummary,
   TokenHistoryClearResult,
   TokenHistoryConfig,
   TokenStatistics,
@@ -162,10 +163,16 @@ export function getAutoCheckinConfig(): Promise<CheckinConfig> {
   return call("get_auto_checkin_config");
 }
 
-export function saveAutoCheckinConfig(config: CheckinConfig): Promise<CheckinConfig> {
-  return call("save_auto_checkin_config", {
+export const CHECKIN_CONFIG_UPDATED = "workbuddy-shift:checkin-config-updated";
+
+export async function saveAutoCheckinConfig(config: CheckinConfig): Promise<CheckinConfig> {
+  const saved = await call<CheckinConfig>("save_auto_checkin_config", {
     config: config as unknown as Record<string, unknown>,
   });
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(CHECKIN_CONFIG_UPDATED, { detail: saved }));
+  }
+  return saved;
 }
 
 export function getCheckinLogs(): Promise<{ logs: CheckinLog[] }> {
@@ -230,6 +237,10 @@ export function getRotateLogs(): Promise<{ logs: RotateLog[] }> {
 
 export function refreshAccountToken(accountId: string): Promise<AccountMeta> {
   return call("refresh_account_token", { accountId });
+}
+
+export function runKeepaliveNow(): Promise<KeepaliveNowSummary> {
+  return call("run_keepalive_now");
 }
 
 /** 保存文本到指定路径（桌面：先弹保存对话框；只允许 .csv、≤16 MiB）。 */

@@ -16,6 +16,8 @@ import type { ReactNode } from "react";
 export type StatusChipKey =
   | "mark"
   | "relogin"
+  | "keepaliveOverdue"
+  | "keepaliveUnavailable"
   | "refreshFailed"
   | "rateLimit"
   | "checkinPending"
@@ -45,35 +47,39 @@ export const STATUS_PRIORITY: Record<StatusChipKey, number> = {
   mark: 1,
   /** 需重新登录 / Token 过期，阻断使用。 */
   relogin: 2,
+  /** 续期滞后预警，可自愈，低于需重新登录。 */
+  keepaliveOverdue: 3,
+  /** 加密信封账号无法自动保活，可由客户端继续使用。 */
+  keepaliveUnavailable: 4,
   /** 续期未保存（R13 T1.4）：新凭据可能还在内存里，未必需要重登。 */
-  refreshFailed: 3,
+  refreshFailed: 5,
   /** 模型限额，直接影响当前任务。 */
-  rateLimit: 4,
+  rateLimit: 6,
   /** 今日未签到，可操作提醒。 */
-  checkinPending: 5,
+  checkinPending: 7,
   /** 自动签到被关闭，配置状态。 */
-  autoCheckinOff: 6,
+  autoCheckinOff: 8,
   /** 建议优先使用（有即将到期积分）。 */
-  creditPriority: 7,
+  creditPriority: 9,
   /** 今日已签到，纯信息。 */
-  checkinDone: 8,
+  checkinDone: 10,
   /** 旅行状态，纯信息。 */
-  travel: 9,
+  travel: 11,
   /**
    * 凭据形态（R6-02）：chip 有两态 —— 能按需解密时「按需解密」，读不了时「凭据已加密」
    * 并给原因（R9-07）。它只是**能读 / 不能读**的说明、不阻断使用（信封账号照常能切换），
    * 所以排在纯信息档、比「最近切换」更靠前——两态都在解释「为什么没有『需重新登录』」。
    */
-  credential: 10,
+  credential: 12,
   /**
    * 「最近切换」（issue #184）：纯信息，但比身份属性更贴近「我刚做了什么」，
    * 所以排在 `enterprise` 之前——紧凑卡只剩一个空槽时优先留下它。
    */
-  lastUsed: 11,
+  lastUsed: 13,
   /** 身份属性。 */
-  enterprise: 12,
+  enterprise: 14,
   /** 多端在用汇总。 */
-  multiTool: 13,
+  multiTool: 15,
 };
 
 /** 紧凑卡固定 3 个状态槽（含标记）。 */

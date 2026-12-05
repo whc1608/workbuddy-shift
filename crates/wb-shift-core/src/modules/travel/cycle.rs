@@ -88,7 +88,7 @@ pub async fn depart_travel_for_account(account: &Value) -> Value {
         crate::modules::at_rest::AccessMode::Write,
     );
     let account = resolved.as_ref().unwrap_or(account);
-    let acc = ensure_fresh_token(account.clone(), &cfg).await;
+    let acc = ensure_fresh_token_with_trigger(account.clone(), &cfg, RefreshTrigger::Travel).await;
     let uid = acc.get("uid").and_then(Value::as_str).map(String::from);
     let uid_ref = uid.as_deref();
 
@@ -234,7 +234,7 @@ async fn claim_travel_for_account(account: &Value, prior: &Value) -> Value {
         crate::modules::at_rest::AccessMode::Write,
     );
     let account = resolved.as_ref().unwrap_or(account);
-    let acc = ensure_fresh_token(account.clone(), &cfg).await;
+    let acc = ensure_fresh_token_with_trigger(account.clone(), &cfg, RefreshTrigger::Travel).await;
 
     let (status, acc) = fetch_travel_status(acc).await;
     if status.get("ok").and_then(Value::as_bool) != Some(true) {
@@ -320,7 +320,7 @@ pub(super) async fn sync_account_for_dispatch(account: &Value, prior: Option<&Va
         crate::modules::at_rest::AccessMode::Write,
     );
     let account = resolved.as_ref().unwrap_or(account);
-    let acc = ensure_fresh_token(account.clone(), &cfg).await;
+    let acc = ensure_fresh_token_with_trigger(account.clone(), &cfg, RefreshTrigger::Travel).await;
     let uid = acc.get("uid").and_then(Value::as_str).map(String::from);
     let uid_ref = uid.as_deref();
 

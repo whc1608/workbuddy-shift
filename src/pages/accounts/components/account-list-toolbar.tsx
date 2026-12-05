@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUp, ArrowUpDown, Columns3, RefreshCw, Rows3, Sparkles } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpDown, Columns3, RefreshCw, Rows3, RotateCw, Sparkles } from "lucide-react";
 
 import { DemoAction } from "@/components/demo-action";
 import { Badge } from "@/components/ui/badge";
@@ -28,6 +28,9 @@ interface Props {
   refreshLabel: string;
   demoMode: boolean;
   onRefresh: () => void;
+  keepaliveBusy: boolean;
+  keepaliveDisabled: boolean;
+  onKeepaliveNow: () => void;
   /** 当前排序（九项单选 + 同项反转）。 */
   sort: SortState;
   /** 点击某个维度：非当前项=切换并按默认方向，当前项=只翻转方向。 */
@@ -97,6 +100,9 @@ export function AccountListToolbar({
   refreshLabel,
   demoMode,
   onRefresh,
+  keepaliveBusy,
+  keepaliveDisabled,
+  onKeepaliveNow,
   sort,
   onSortChange,
   rateLimitEnabled,
@@ -252,6 +258,33 @@ export function AccountListToolbar({
               </TooltipContent>
             </Tooltip>
           )}
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span>
+                <DemoAction>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-9 gap-1.5 rounded-lg px-2"
+                    disabled={keepaliveDisabled || keepaliveBusy || busy}
+                    onClick={onKeepaliveNow}
+                    aria-label={keepaliveBusy ? "全部续期：正在运行" : "全部续期"}
+                    aria-busy={keepaliveBusy || undefined}
+                  >
+                    <RotateCw className={keepaliveBusy ? "animate-spin" : undefined} />
+                    <span>{keepaliveBusy ? "续期中…" : "全部续期"}</span>
+                  </Button>
+                </DemoAction>
+              </span>
+            </TooltipTrigger>
+            <TooltipContent side="top">
+              {demoMode
+                ? "演示模式下不可操作"
+                : keepaliveDisabled
+                  ? "当前没有可续期账号"
+                  : "串行续期所有可处理账号，已需重登的账号会跳过"}
+            </TooltipContent>
+          </Tooltip>
           <Tooltip>
             <TooltipTrigger asChild>
               <span>

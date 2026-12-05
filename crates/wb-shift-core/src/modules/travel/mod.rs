@@ -14,11 +14,12 @@ use crate::modules::account::{
     self, account_display_name, build_auth_headers, has_any_credential, load_accounts, variant_of,
 };
 use crate::modules::config::{
-    http_request, load_checkin_config, load_travel_cache, load_travel_config, now_ms, now_secs,
+    load_checkin_config, load_travel_cache, load_travel_config, now_ms, now_secs,
     save_travel_cache, with_travel_cache_lock, RunFlagGuard, TRAVEL_API_PREFIX,
     WORKBUDDY_API_ENDPOINT,
 };
-use crate::modules::refresh::{ensure_fresh_token, refresh_account_token};
+use crate::modules::refresh::ensure_fresh_token_with_trigger;
+use crate::modules::refresh_audit::RefreshTrigger;
 
 static TRAVEL_RUNNING: AtomicBool = AtomicBool::new(false);
 static TRAVEL_CLAIM_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -76,4 +77,5 @@ mod tests {
     use super::status::*;
     include!("tests/cycle.rs");
     include!("tests/missing_credentials.rs");
+    include!("tests/unauthorized_refresh.rs");
 }

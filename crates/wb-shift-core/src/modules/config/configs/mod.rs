@@ -80,8 +80,9 @@ pub use bundle::{
 pub use checkin::{
     add_checkin_log, compact_checkin_logs, default_checkin_config, load_checkin_config,
     load_checkin_config_with_defaults, load_checkin_logs, parse_clock, save_checkin_config,
-    KEEPALIVE_DEFAULT_DAYS, KEEPALIVE_POLICY_VERSION, KEEPALIVE_POLICY_VERSION_FIELD,
-    KEEPALIVE_SHARD_DAYS_DEFAULT, KEEPALIVE_SHARD_DAYS_MAX,
+    KEEPALIVE_DEFAULT_DAYS, KEEPALIVE_MAX_IDLE_HOURS_DEFAULT, KEEPALIVE_MAX_IDLE_HOURS_MAX,
+    KEEPALIVE_POLICY_VERSION, KEEPALIVE_POLICY_VERSION_FIELD, KEEPALIVE_SHARD_DAYS_DEFAULT,
+    KEEPALIVE_SHARD_DAYS_MAX,
 };
 pub(crate) use credential::{
     load_credential_config_at, load_credential_config_at_with_defaults, save_credential_config_at,

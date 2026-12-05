@@ -15,6 +15,7 @@ import { cn } from "@/lib/utils";
 import type {
   AccountMark,
   AccountMeta,
+  CheckinConfig,
   CredentialConfig,
   RateLimitBorrowed,
   RateLimitEntry,
@@ -23,6 +24,7 @@ import type {
 
 import { chipClass } from "./chip-class";
 import { credentialChipState, RELOGIN_RECOVERY_HINT } from "./credential-state";
+import { keepaliveOverdueChip } from "./keepalive-overdue-chip";
 import { refreshFailureChip } from "./refresh-failure-chip";
 import {
   formatLastUsedAgo,
@@ -71,6 +73,7 @@ export function AccountStatusChips({
   compact,
   creditPriority,
   credentialConfig,
+  keepaliveConfig,
   now,
   onEditMark,
   rateLimits,
@@ -89,6 +92,7 @@ export function AccountStatusChips({
    * 「凭据已加密」，不因为没有配置就猜「按需解密」。
    */
   credentialConfig?: CredentialConfig | null;
+  keepaliveConfig?: CheckinConfig | null;
   /** 限额倒计时的本地时钟（每秒推进）。 */
   now: number;
   /** 点击标记图标 → 打开标记对话框（有标记时才渲染图标）。 */
@@ -220,6 +224,20 @@ export function AccountStatusChips({
         </Badge>
       ),
     });
+    chips.push({
+      key: "keepaliveUnavailable",
+      priority: STATUS_PRIORITY.keepaliveUnavailable,
+      detail: "无法自动保活",
+      node: (
+        <Badge
+          variant="warning"
+          className={chipClass}
+          title="该账号使用客户端加密信封，后台无法自动续期；账号可能被上游回收。"
+        >
+          无法自动保活
+        </Badge>
+      ),
+    });
   } else {
     // `credentialKind` 缺省（旧后端 / 旧快照）与 `plain` / `missing` 都走这里：行为与改造前一致。
     const reloginLabel = account.needsRelogin
@@ -239,6 +257,20 @@ export function AccountStatusChips({
         ),
       });
     }
+  }
+
+  const keepaliveOverdue = keepaliveOverdueChip(account, keepaliveConfig, now);
+  if (keepaliveOverdue) {
+    chips.push({
+      key: "keepaliveOverdue",
+      priority: STATUS_PRIORITY.keepaliveOverdue,
+      detail: keepaliveOverdue.label,
+      node: (
+        <Badge variant="warning" className={chipClass} title={keepaliveOverdue.hint}>
+          {keepaliveOverdue.label}
+        </Badge>
+      ),
+    });
   }
 
   // 9）续期未保存（R13 T1.4）：后端 `refresh_failed_reason` 在卡片上的一句话。

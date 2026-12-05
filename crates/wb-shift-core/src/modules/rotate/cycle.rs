@@ -39,7 +39,12 @@ pub async fn run_rotate_cycle() -> Value {
     let accounts = account::load_accounts();
     let mut candidates: Vec<Candidate> = Vec::with_capacity(accounts.len());
     for acc in &accounts {
-        let credit = credits::get_credit_expiry(acc).await;
+        let credit = credits::get_credit_expiry_for_trigger(
+            acc,
+            crate::modules::at_rest::AccessMode::ReadOnly,
+            crate::modules::refresh_audit::RefreshTrigger::Rotate,
+        )
+        .await;
         candidates.push(to_candidate(acc, &credit));
     }
 

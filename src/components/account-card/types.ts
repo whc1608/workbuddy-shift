@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import type { ToolId } from "@/lib/supported-tools";
 import type {
   AccountMeta,
+  CheckinConfig,
   CreditExpiry,
   CredentialConfig,
   RateLimitBorrowed,
@@ -31,6 +32,8 @@ export interface AccountCardProps {
   todayCheckedIn?: boolean;
   /** 单账号参与许可，独立于全局开关；undefined 表示配置尚未加载。 */
   autoCheckinAllowed?: boolean;
+  /** 全局后台保活配置；未加载时不渲染闲置预警。 */
+  keepaliveConfig?: CheckinConfig | null;
   /** 今日旅行状态（undefined=查询中/未知，不渲染标签） */
   travelStatus?: TravelStatus;
   /** 该账号当前受限的模型（来自本机日志台账）；空/缺失=无受限，不渲染图标。 */

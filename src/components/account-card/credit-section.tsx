@@ -27,10 +27,25 @@ export function AccountCreditSection({ account, compact, credit, creditLoading, 
   const resources = creditResources(credit);
   const visibleResources = resources.slice(0, 2);
   const expiringAmount = credit?.ok ? credit.expiringSoonRemaining ?? 0 : 0;
+  const reloginReason = account.needsReloginReason?.trim();
   return (
     <>
       <section className={cn("flex min-w-0 flex-1 flex-col", compact ? "px-3.5 pb-4 pt-3" : "px-5 pb-5 pt-4")}>
-        {creditLoading ? (
+        {account.needsRelogin ? (
+          <div className="flex min-w-0 items-start gap-2 py-3 text-sm text-danger">
+            <Coins className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+            <p className="min-w-0 break-words">
+              {reloginReason ? `需重新登录：${reloginReason}` : "需重新登录"}
+            </p>
+          </div>
+        ) : /*
+          刷新中但**手里已有上一次的数据**：继续把那组数字显示出来，只在角落打一个转圈。
+          以前这里是 `creditLoading` 优先，一刷新就把整块换成「积分查询中…」——
+          十几个账号并发采、慢的那个要几十秒，于是先回来的账号也跟着一起被遮住，
+          整页看起来像卡死。现在每个账号的响应回来就自己替换，互不等待。
+          首次加载（无任何数据）仍保留骨架文案，那时没有可显示的旧值。
+        */
+        creditLoading && !credit ? (
           <div className="flex items-center gap-2 py-3 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />积分查询中…</div>
         ) : !credit ? (
           <div className="py-3 text-sm text-muted-foreground">等待积分数据…</div>
@@ -50,6 +65,9 @@ export function AccountCreditSection({ account, compact, credit, creditLoading, 
               </span>
               <span className={cn("text-muted-foreground", compact ? "text-[11px]" : "text-xs")}>{credit.unlimited || account.isEnterprise ? "企业配额" : `${resources.length} 个积分包`}</span>
               <div className={cn("ml-auto flex items-center gap-1.5 text-muted-foreground", compact ? "text-[11px]" : "text-xs")} title={expiringAmount > 0 ? `${formatAmount(expiringAmount)} 积分将在 7 天内到期` : resources[0]?.expireAt ? `最近到期 ${formatCreditExpiry(resources[0].expireAt)}` : "当前积分长期有效"}>
+                {/* 刷新中且还显示着旧数据：转圈放在时间戳旁边，说明「这组数字是旧的、正在换新」。
+                    不放回整块骨架屏，那会把已经可读的数字遮掉。 */}
+                {creditLoading && <Loader2 className="size-3 animate-spin shrink-0" aria-label="正在刷新积分" />}
                 <Clock3 className="size-3.5 shrink-0" />
                 <span className="whitespace-nowrap tabular-nums">{creditUpdatedAt ? `${formatCreditUpdatedAt(creditUpdatedAt)} 更新` : "—"}</span>
               </div>
