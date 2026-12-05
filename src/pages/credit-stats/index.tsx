@@ -23,6 +23,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { DemoAction } from "@/components/demo-action";
 import { ExportMenu } from "@/components/export-menu";
+import { InfoHint } from "@/components/info-hint";
 import { OAuthLoginDialog } from "@/components/oauth-login-dialog";
 import { StatsRangeControl } from "@/components/stats-range";
 import * as api from "@/lib/api";
@@ -113,6 +114,19 @@ import {
 function formatMs(value: number | null): string {
   return value === null ? "…" : `${(value / 1000).toFixed(1)}s`;
 }
+
+/**
+ * 页头「口径说明」浮层里的静态解释（默认收起）。
+ *
+ * 原先这段解释常驻在标题下方，加上动态口径、月份退化说明与取数耗时，首屏最多叠 5 行
+ * 11px 灰字。折叠只改呈现：数字怎么来、有哪些限制仍然写全（`StatsRangeControl`
+ * 的月份选项另有同名 `title` 提示，不依赖浮层）。逐请求明细的实际上限由动态口径行
+ * 直接给出（`明细上限 N 条/账号`），浮层里只写「有上限」这一层。
+ */
+const CALIBER_NOTES = [
+  "积分按账号汇总（国内版与国际版分开计算）；「客户端」筛选在官方明细上做，选中具体客户端时总览改「据明细汇总」。",
+  "官方用量接口只提供近 30 天；逐请求明细有每账号条数上限，聚合与趋势不受此限制。",
+];
 
 /** 进入统计页时距上次采集超过此时长（ms）则自动重新采集一次 */
 const STATISTICS_AUTO_REFRESH_MS = 30 * 60 * 1000;
@@ -667,8 +681,22 @@ export default function CreditStatsPage() {
     stats?.rangeFallback === true
       ? `官方接口只接受近 ${stats?.windowProbe?.maxDays ?? 30} 天窗口，已按近 30 天统计`
       : null;
-  // 「本月」在只支持 30 天窗口时退化成 30 天切片，必须如实标注。
+  // 「本月」在只支持 30 天窗口时退化成 30 天切片，必须如实标注（收起进「口径说明」浮层，
+  // 统计范围控件上的「本月」按钮本身也带同义提示，不会只存在于悬停里）。
   const monthNote = monthSliceNote(range, supports90d);
+  /**
+   * 三段取数耗时：诊断信息，折进浮层后页头不再单独占一行。
+   * 刷新进度另有出口（刷新按钮显示「更新中 N/2 项」），不依赖这行。
+   */
+  const timingNote =
+    progressive.running || progressive.timing.officialMs !== null
+      ? `本次取数：本地 ${formatMs(progressive.timing.localMs)} · 积分 ${formatMs(
+          progressive.timing.creditsMs,
+        )} · 官方 ${formatMs(progressive.timing.officialMs)}${
+          progressive.phase.local ? " · 本地已更新" : ""
+        }`
+      : null;
+
   const variantEmpty =
     viewVariant !== "all" && variantAccountIds !== null && variantAccountIds.size === 0;
   /**
@@ -723,35 +751,28 @@ export default function CreditStatsPage() {
             当前数据更新于{" "}
             {formatDateTime(updatedAt ?? undefined)}
           </p>
-          <p className="mt-1 max-w-2xl text-[11px] leading-5 text-muted-foreground">
-            积分按账号汇总（国内版与国际版分开计算）；「客户端」筛选在官方明细上做，
-            选中具体客户端时总览改「据明细汇总」。官方用量接口只提供近 30 天，
-            逐请求明细每账号上限 1000 条（聚合不受此限制）。
-          </p>
+          {/*
+            页头只有这一行 11px 灰字：动态口径摘要 + 「口径说明」入口。
+            静态解释、月份退化说明、三段取数耗时都在浮层里，避免首屏被解释性文字占满。
+          */}
           {stats ? (
-            <p className="mt-0.5 max-w-2xl text-[11px] leading-5 text-muted-foreground">
-            {ledgerCaliber ??
-              (clientDetail
-                ? `据明细汇总（${CLIENT_VIEW_LABELS[clientView]}）· ${clientDetail.records} 条 · ${
-                    clientDetail.truncated ? "部分截断（数字为下限）" : "未截断"
-                  }${rangeFallbackText ? ` · ${rangeFallbackText}` : ""}`
-                : official
-                  ? `官方口径：${officialRangeText} · 明细上限 ${official.detailLimitPerAccount} 条/账号${
-                      rangeFallbackText ? ` · ${rangeFallbackText}` : ""
-                    }`
-                  : `本地观察口径：${localCoverageText(coverage)}`)}
-            </p>
-          ) : null}
-          {monthNote ? (
-            <p className="mt-0.5 max-w-2xl text-[11px] leading-5 text-muted-foreground">{monthNote}</p>
-          ) : null}
-
-          {progressive.running || progressive.timing.officialMs !== null ? (
-            <p className="mt-1 flex flex-wrap gap-x-3 text-[11px] text-muted-foreground">
-              <span>本地 {formatMs(progressive.timing.localMs)}</span>
-              <span>积分 {formatMs(progressive.timing.creditsMs)}</span>
-              <span>官方 {formatMs(progressive.timing.officialMs)}</span>
-              {progressive.phase.local ? <span className="text-success">本地已更新</span> : null}
+            <p className="mt-1 flex max-w-2xl flex-wrap items-center gap-x-1.5 text-[11px] leading-5 text-muted-foreground">
+              <span>
+                {ledgerCaliber ??
+                  (clientDetail
+                    ? `据明细汇总（${CLIENT_VIEW_LABELS[clientView]}）· ${clientDetail.records} 条 · ${
+                        clientDetail.truncated ? "部分截断（数字为下限）" : "未截断"
+                      }${rangeFallbackText ? ` · ${rangeFallbackText}` : ""}`
+                    : official
+                      ? `官方口径：${officialRangeText} · 明细上限 ${official.detailLimitPerAccount} 条/账号${
+                          rangeFallbackText ? ` · ${rangeFallbackText}` : ""
+                        }`
+                      : `本地观察口径：${localCoverageText(coverage)}`)}
+              </span>
+              <InfoHint
+                label="统计口径说明"
+                lines={[...CALIBER_NOTES, monthNote, timingNote]}
+              />
             </p>
           ) : null}
         </div>

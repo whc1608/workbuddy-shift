@@ -5,6 +5,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { DemoAction } from "@/components/demo-action";
 import { ExportMenu } from "@/components/export-menu";
+import { InfoHint } from "@/components/info-hint";
 import { StatsRangeControl } from "@/components/stats-range";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -315,26 +316,29 @@ function TokenStatsContent({ sourceTabs }: { sourceTabs: SourceTab[] }) {
               <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
                 当前数据更新于 {stats ? formatDateTime(stats.generatedAt) : "—"}
               </p>
+              {/*
+                页头只留一行摘要 + 一个「口径说明」入口：原先这里是 4 行长灰字，
+                合并说明、「未归属」说明、历史行说明全铺在首屏。文案本身不能删
+                （见 `header-notes.ts` 文件头），只是折进浮层。
+                「与 CLI 标签页数字重叠」留在摘要里，因为它是唯一会让用户把正常
+                现象当成重复计费的结论，藏起来成本最高。
+              */}
               {source ? (
-                <p className="mt-1 max-w-2xl text-[11px] leading-5 text-muted-foreground">
-                  本地日志口径（不是官方账单）：覆盖 {formatDate(source.coverageStartAt)} ~{" "}
-                  {formatDate(source.coverageEndAt)} · 账号：{scopeLabel} · 逐请求明细仅 CodeBuddy CLI 提供
-                </p>
-              ) : null}
-              {notes.mergeNote ? (
-                <p className="mt-1 max-w-2xl text-[11px] leading-5 text-muted-foreground">
-                  {notes.mergeNote}
-                </p>
-              ) : null}
-              {notes.unassignedNote ? (
-                <p className="mt-1 max-w-2xl text-[11px] leading-5 text-muted-foreground">
-                  {notes.unassignedNote}
-                </p>
-              ) : null}
-              {notes.historyNote ? (
-                <p className="mt-1 flex max-w-2xl items-start gap-1.5 text-[11px] leading-5 text-muted-foreground">
-                  <Info className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/70" aria-hidden="true" />
-                  <span>{notes.historyNote}</span>
+                <p className="mt-1 flex max-w-2xl flex-wrap items-center gap-x-1.5 text-[11px] leading-5 text-muted-foreground">
+                  <span>
+                    本地日志口径（不是官方账单）· 覆盖 {formatDate(source.coverageStartAt)} ~{" "}
+                    {formatDate(source.coverageEndAt)} · 账号：{scopeLabel}
+                    {merged ? " · 与「CodeBuddy CLI」标签页数字重叠" : ""}
+                  </span>
+                  <InfoHint
+                    label="统计口径说明"
+                    lines={[
+                      "逐请求明细仅 CodeBuddy CLI 提供；日志轮转或删除会低估用量。",
+                      notes.mergeNote,
+                      notes.unassignedNote,
+                      notes.historyNote,
+                    ]}
+                  />
                 </p>
               ) : null}
               {notes.staleNote ? (
